@@ -2,10 +2,11 @@ name: Моніторинг графіка відключень
 
 on:
   schedule:
-    # Раз на 30 хв: ~1440 запусків/місяць, вкладається у 2000 безкоштовних
-    # хвилин для приватного репозиторію. Якщо репозиторій публічний
-    # (хвилини безлімітні) — можна повернути '*/10 * * * *'.
-    - cron: '*/30 * * * *'
+    # Кожні 5 хв (найчастіше, що дозволяє GitHub; запуски можуть запізнюватися).
+    # Розраховано на ПУБЛІЧНИЙ репозиторій — там хвилини Actions безлімітні.
+    # Для приватного репозиторію поверніть '*/30 * * * *', інакше безкоштовні
+    # 2000 хв/місяць закінчаться приблизно за тиждень.
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -45,6 +46,8 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Ключ шифрування списку підписників. Без нього вибір черги вимкнено.
+          SUBSCRIBERS_KEY: ${{ secrets.SUBSCRIBERS_KEY }}
           SEND_IMAGE: ${{ vars.SEND_IMAGE || '1' }}
         run: python check.py
 
@@ -53,9 +56,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add state.json
+          if [ -f subscribers.enc ]; then git add subscribers.enc; fi
           if git diff --cached --quiet; then
             echo "Стан не змінився — коміт не потрібен"
           else
             git commit -m "chore: оновлено стан графіка GPV [skip ci]"
+            # Якщо за цей час у main з'явилися інші коміти — підтягуємо їх
+            git pull --rebase origin "$GITHUB_REF_NAME"
             git push origin HEAD:"$GITHUB_REF_NAME"
           fi

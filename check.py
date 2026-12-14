@@ -18,12 +18,16 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from datetime import date, datetime
 from pathlib import Path
 
 import requests
 
-from gpv_parser import changed_groups, format_diff, format_schedule, parse_image
+from bot_commands import process_updates
+from gpv_parser import changed_groups, format_diff, format_schedule, off_ranges, parse_image
+from subscribers import Subscribers
+from tg import call
 
 # Щоб емодзі в повідомленнях не ламали консоль на Windows (cp1251)
 try:
@@ -167,10 +171,12 @@ def pick_baseline(key: str, current: dict, options: dict) -> tuple[dict | None, 
     return previous, False
 
 
-def build_message(label: str, current: dict, baseline: dict | None, rollover: bool) -> tuple[str | None, bool]:
+def build_message(
+    label: str, current: dict, baseline: dict | None, rollover: bool
+) -> tuple[str | None, bool, dict | None]:
     """
-    Текст повідомлення і чи прикладати зображення.
-    (None, _) — надсилати нічого не треба (у клітинках нічого не змінилося).
+    Повне повідомлення (для власника), чи прикладати зображення, і з чим порівнювали.
+    (None, ...) — надсилати нічого не треба (у клітинках нічого не змінилося).
     """
     new_grid = current.get("grid")
     head = f"🕓 Оновлено: {fmt_date(current.get('date', ''))}"
@@ -180,6 +186,7 @@ def build_message(label: str, current: dict, baseline: dict | None, rollover: bo
             f"🔔 {label} оновлено, але розібрати картинку не вдалося — "
             f"дивіться зображення.\n{head}\n\n🌐 {PAGE_URL}",
             True,
+            None,
         )
 
     old_grid = None
@@ -192,7 +199,7 @@ def build_message(label: str, current: dict, baseline: dict | None, rollover: bo
     if old_grid:
         diff = format_diff(old_grid, new_grid)
         if diff.startswith(NO_CHANGES):
-            return None, False
+            return None, False, old_grid
         title = (
             f"🔔 {label} — зміни порівняно з учорашнім графіком на завтра!"
             if rollover
@@ -203,41 +210,64 @@ def build_message(label: str, current: dict, baseline: dict | None, rollover: bo
             f"{title}\n{head}\n\n{diff}\n\n"
             f"📋 Тепер без світла:\n{summary}\n\n🌐 {PAGE_URL}",
             True,
+            old_grid,
         )
 
     if baseline and baseline.get("value") == current["value"]:
-        return None, False  # той самий файл, порівняти клітинки не вдалося
+        return None, False, None  # той самий файл, порівняти клітинки не вдалося
 
     return (
         f"🆕 {label}: години без світла\n{head}\n\n"
         f"{format_schedule(new_grid)}\n\n🌐 {PAGE_URL}",
         True,
+        None,
     )
 
 
-def tg_post(token: str, method: str, data: dict) -> bool:
-    try:
-        response = requests.post(f"{TELEGRAM_API}{token}/{method}", data=data, timeout=40)
-    except requests.RequestException as exc:
-        print(f"::warning::Telegram {method} не вдався: {type(exc).__name__}")
-        return False
-    if not response.ok:
-        print(f"::warning::Telegram {method} не вдався: {response.status_code} {response.text[:300]}")
-    return response.ok
+def queue_message(label: str, current: dict, old_grid: dict | None, queue: str) -> str | None:
+    """Повідомлення для підписника лише про його чергу; None — його черги не стосується."""
+    new_grid = current.get("grid")
+    head = f"🕓 Оновлено: {fmt_date(current.get('date', ''))}"
+    if not new_grid:
+        return (f"🔔 {label} оновлено, але розібрати картинку не вдалося — "
+                f"перевірте свою чергу {queue} на сайті.\n{head}\n\n🌐 {PAGE_URL}")
+    hours = off_ranges(new_grid.get(queue, ""))
+    now_line = ("без світла: " + ", ".join(hours)) if hours else "відключень немає ✅"
+    if old_grid is None:
+        return f"🆕 {label}, черга {queue}:\n{now_line}\n{head}"
+    if old_grid.get(queue) == new_grid.get(queue):
+        return None
+    diff = format_diff({queue: old_grid.get(queue, "")}, {queue: new_grid.get(queue, "")})
+    return (f"🔔 {label}: зміни для черги {queue}!\n{head}\n\n{diff}\n\n"
+            f"📋 Тепер {now_line}")
 
 
-def send_telegram(token: str, chat_id: str, label: str, current: dict, text: str, with_image: bool) -> bool:
-    """True, якщо головне (текстове) повідомлення доставлено."""
-    if not tg_post(token, "sendMessage", {
+def queue_schedule_text(options: dict, queue: str) -> str:
+    """Графік черги на сьогодні й завтра — для /now і після вибору черги."""
+    lines = []
+    for key, name in ((TODAY, "Сьогодні"), (TOMORROW, "Завтра")):
+        grid = (options.get(key) or {}).get("grid")
+        if not grid:
+            lines.append(f"{name}: графіка ще немає" if key == TOMORROW else f"{name}: немає даних")
+            continue
+        hours = off_ranges(grid.get(queue, ""))
+        lines.append(f"{name}: " + (("без світла " + ", ".join(hours)) if hours else "відключень немає ✅"))
+    return "\n".join(lines)
+
+
+def send_owner(token: str, chat_id: str, label: str, current: dict, text: str, with_image: bool) -> bool:
+    """Повне повідомлення власнику (як і раніше). True, якщо текст доставлено."""
+    ok, _, _ = call(token, "sendMessage", {
         "chat_id": chat_id,
         "text": f"{text}\n\n{FOOTER}",
         "disable_web_page_preview": "true",
-    }):
+    })
+    if not ok:
         return False
-    print(f"Надіслано: {label}")
+    print(f"Надіслано власнику: {label}")
     if with_image and (SEND_IMAGE or not current.get("grid")):
         # Невдале фото — не причина повторювати вже надісланий текст
-        tg_post(token, "sendPhoto", {
+        call(token, "sendPhoto", {
             "chat_id": chat_id,
             "photo": image_url(current["value"]),
             "caption": f"🖼 {label}",
@@ -245,23 +275,52 @@ def send_telegram(token: str, chat_id: str, label: str, current: dict, text: str
     return True
 
 
+def send_subscribers(token: str, subs: Subscribers, owner_id: str, label: str,
+                     current: dict, old_grid: dict | None) -> int:
+    """Розіслати підписникам лише їхні черги. Повертає кількість надісланих."""
+    sent = 0
+    for queue, chat_ids in subs.by_queue().items():
+        text = queue_message(label, current, old_grid, queue)
+        if text is None:
+            continue
+        for sub_id in chat_ids:
+            if sub_id == owner_id:
+                continue  # власник уже отримав повне повідомлення
+            ok, _, code = call(token, "sendMessage", {
+                "chat_id": sub_id,
+                "text": f"{text}\n\n🌐 {PAGE_URL}\n\n{FOOTER}",
+                "disable_web_page_preview": "true",
+            })
+            if ok:
+                sent += 1
+            elif code == 403:
+                subs.remove(sub_id)  # людина заблокувала бота
+            time.sleep(0.05)  # ліміти Telegram
+    if sent:
+        print(f"Надіслано підписникам: {sent}")
+    return sent
+
+
 def main() -> int:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    dry_run = not token or not chat_id
 
+    try:
+        subs = Subscribers()
+    except RuntimeError as exc:
+        print(f"::error::{exc}")
+        return 1
+    if not subs.enabled:
+        print("Секрет SUBSCRIBERS_KEY не задано — вибір черги вимкнено, працює лише TELEGRAM_CHAT_ID.")
+
+    dry_run = not token or not (chat_id or subs.enabled)
     if dry_run:
         print("DRY RUN: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не задані — "
               "повідомлення не надсилаються, але state.json оновлюється.")
     else:
-        try:
-            me = requests.get(f"{TELEGRAM_API}{token}/getMe", timeout=20)
-            token_ok = me.ok and me.json().get("ok")
-        except requests.RequestException as exc:
-            print(f"::error::Telegram недоступний: {type(exc).__name__}")
-            return 1
-        if not token_ok:
-            print(f"::error::Некоректний TELEGRAM_BOT_TOKEN: {me.text[:300]}")
+        ok, _, code = call(token, "getMe", timeout=20)
+        if not ok:
+            print(f"::error::Telegram недоступний або некоректний TELEGRAM_BOT_TOKEN ({code})")
             return 1
 
     state = load_state()
@@ -297,7 +356,7 @@ def main() -> int:
             continue
 
         baseline, rollover = pick_baseline(key, current, options)
-        text, with_image = build_message(label, current, baseline, rollover)
+        text, with_image, old_grid = build_message(label, current, baseline, rollover)
 
         if text is None:
             print(f"{label}: файл оновлено, але клітинки не змінилися")
@@ -308,7 +367,11 @@ def main() -> int:
         if dry_run:
             delivered = True
         else:
-            delivered = send_telegram(token, chat_id, label, current, text, with_image)
+            # Спершу власник: якщо Telegram недоступний, нікому не надсилаємо й
+            # повторимо наступного разу (без дублів для підписників)
+            delivered = send_owner(token, chat_id, label, current, text, with_image) if chat_id else True
+            if delivered and subs.enabled:
+                send_subscribers(token, subs, chat_id, label, current, old_grid)
             sent_any = sent_any or delivered
 
         if delivered:
@@ -317,7 +380,17 @@ def main() -> int:
             # Стан не оновлюємо — наступний запуск спробує надіслати ще раз
             print(f"::warning::{label}: не надіслано, повторимо наступного разу")
 
+    # Команди й кнопки — після розсилки, щоб /now показував свіжий графік
+    if not dry_run and subs.enabled:
+        handled = process_updates(
+            token, state, subs, lambda q: queue_schedule_text(options, q), FOOTER
+        )
+        if handled:
+            print(f"Оброблено повідомлень від користувачів: {handled}")
+
     save_state(state)
+    if subs.save():
+        print("Список підписників оновлено")
 
     if not fetched_any:
         print("::error::Не вдалося отримати жодних даних з API сайту")

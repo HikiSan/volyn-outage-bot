@@ -1,0 +1,110 @@
+"""
+Обробка команд і кнопок бота.
+
+Бот не працює постійно: під час кожного запуску в GitHub Actions він забирає
+нові повідомлення через getUpdates і відповідає на них. Тому відповідь
+приходить із затримкою в кілька хвилин.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from gpv_parser import GROUPS
+from subscribers import Subscribers
+from tg import call
+
+DELAY_NOTE = "⏳ Бот перевіряє повідомлення раз на кілька хвилин, тож відповідь може прийти не одразу."
+
+QUEUE_KEYBOARD = {
+    "inline_keyboard": [
+        [{"text": f"Черга {g}", "callback_data": f"q:{g}"} for g in (f"{n}.1", f"{n}.2")]
+        for n in range(1, 7)
+    ]
+}
+
+HELP = (
+    "Команди:\n"
+    "/cherga — обрати або змінити чергу\n"
+    "/now — графік вашої черги на сьогодні й завтра\n"
+    "/stop — відписатися\n\n"
+    "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції."
+)
+
+
+def process_updates(
+    token: str,
+    state: dict,
+    subs: Subscribers,
+    schedule_text: Callable[[str], str],
+    footer: str,
+) -> int:
+    """Обробити нові повідомлення. Повертає кількість оброблених оновлень."""
+    ok, updates, _ = call(token, "getUpdates", {
+        "offset": state.get("tg_offset"),
+        "timeout": 0,
+        "allowed_updates": ["message", "callback_query"],
+    })
+    if not ok or not updates:
+        return 0
+
+    def send(chat_id, text, keyboard=None):
+        call(token, "sendMessage", {
+            "chat_id": chat_id,
+            "text": f"{text}\n\n{footer}",
+            "reply_markup": keyboard,
+            "disable_web_page_preview": "true",
+        })
+
+    for update in updates:
+        state["tg_offset"] = update["update_id"] + 1
+
+        if "callback_query" in update:
+            cq = update["callback_query"]
+            data = cq.get("data", "")
+            msg = cq.get("message") or {}
+            chat_id = (msg.get("chat") or {}).get("id")
+            queue = data[2:] if data.startswith("q:") else None
+            if chat_id is None or queue not in GROUPS:
+                call(token, "answerCallbackQuery", {"callback_query_id": cq["id"]})
+                continue
+            subs.set(chat_id, queue)
+            call(token, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": f"Обрано чергу {queue}"})
+            call(token, "editMessageText", {
+                "chat_id": chat_id,
+                "message_id": msg.get("message_id"),
+                "text": f"✅ Ваша черга: {queue}",
+            })
+            send(chat_id,
+                 f"Готово! Надсилатиму лише зміни для черги {queue}.\n\n{schedule_text(queue)}\n\n{HELP}")
+            continue
+
+        message = update.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        text = (message.get("text") or "").strip()
+        if chat_id is None or not text:
+            continue
+        command = text.split()[0].split("@")[0].lower()
+
+        if command == "/start":
+            send(chat_id,
+                 "Привіт! Я повідомляю про графік відключень світла на Волині "
+                 "і зміни в ньому — лише для вашої черги.\n\nОберіть свою чергу:\n\n" + DELAY_NOTE,
+                 QUEUE_KEYBOARD)
+        elif command in ("/cherga", "/queue"):
+            send(chat_id, "Оберіть свою чергу:", QUEUE_KEYBOARD)
+        elif command == "/stop":
+            removed = subs.remove(chat_id)
+            send(chat_id, "Вас відписано. Повернутися: /start" if removed else "Ви й так не підписані. Підписатися: /start")
+        elif command in ("/now", "/status"):
+            queue = subs.get(chat_id)
+            if queue:
+                send(chat_id, f"Ваша черга: {queue}\n\n{schedule_text(queue)}")
+            else:
+                send(chat_id, "Ви ще не обрали чергу:", QUEUE_KEYBOARD)
+        else:
+            queue = subs.get(chat_id)
+            send(chat_id, (f"Ваша черга: {queue}\n\n" if queue else "") + HELP,
+                 None if queue else QUEUE_KEYBOARD)
+
+    return len(updates)
