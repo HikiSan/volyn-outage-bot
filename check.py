@@ -48,6 +48,7 @@ TRACKED = {
 STATE_FILE = Path(__file__).with_name("state.json")
 SEND_IMAGE = os.getenv("SEND_IMAGE", "1").strip() not in ("0", "false", "False", "no")
 NO_CHANGES = "Клітинки графіка не змінилися"
+FOOTER = "ℹ️ Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan"
 
 try:
     from zoneinfo import ZoneInfo
@@ -229,7 +230,7 @@ def send_telegram(token: str, chat_id: str, label: str, current: dict, text: str
     """True, якщо головне (текстове) повідомлення доставлено."""
     if not tg_post(token, "sendMessage", {
         "chat_id": chat_id,
-        "text": text,
+        "text": f"{text}\n\n{FOOTER}",
         "disable_web_page_preview": "true",
     }):
         return False
