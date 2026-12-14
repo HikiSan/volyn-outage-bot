@@ -91,10 +91,15 @@ def off_ranges(row: str) -> list[str]:
     return ranges
 
 
-def format_schedule(grid: dict[str, str]) -> str:
-    """Повний графік: години без світла для кожної черги."""
+def changed_groups(old: dict[str, str], new: dict[str, str]) -> list[str]:
+    """Черги, у яких змінилася хоча б одна півгодина (у порядку 1.1 … 6.2)."""
+    return [g for g in GROUPS if old.get(g) != new.get(g)]
+
+
+def format_schedule(grid: dict[str, str], groups: list[str] | None = None) -> str:
+    """Години без світла для вказаних черг (за замовчуванням — для всіх)."""
     lines = []
-    for group in GROUPS:
+    for group in groups or GROUPS:
         ranges = off_ranges(grid.get(group, ""))
         lines.append(f"• {group}: {', '.join(ranges) if ranges else 'без відключень'}")
     return "\n".join(lines)

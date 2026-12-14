@@ -23,7 +23,7 @@ from pathlib import Path
 
 import requests
 
-from gpv_parser import format_diff, format_schedule, parse_image
+from gpv_parser import changed_groups, format_diff, format_schedule, parse_image
 
 # Щоб емодзі в повідомленнях не ламали консоль на Windows (cp1251)
 try:
@@ -197,7 +197,12 @@ def build_message(label: str, current: dict, baseline: dict | None, rollover: bo
             if rollover
             else f"🔔 {label} — зміни в графіку!"
         )
-        return f"{title}\n{head}\n\n{diff}\n\n🌐 {PAGE_URL}", True
+        summary = format_schedule(new_grid, changed_groups(old_grid, new_grid))
+        return (
+            f"{title}\n{head}\n\n{diff}\n\n"
+            f"📋 Тепер без світла:\n{summary}\n\n🌐 {PAGE_URL}",
+            True,
+        )
 
     if baseline and baseline.get("value") == current["value"]:
         return None, False  # той самий файл, порівняти клітинки не вдалося
