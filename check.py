@@ -314,11 +314,13 @@ def main() -> int:
         print("Секрет SUBSCRIBERS_KEY не задано — вибір черги вимкнено, працює лише TELEGRAM_CHAT_ID.")
 
     dry_run = not token or not (chat_id or subs.enabled)
+    bot_username = None
     if dry_run:
         print("DRY RUN: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не задані — "
               "повідомлення не надсилаються, але state.json оновлюється.")
     else:
-        ok, _, code = call(token, "getMe", timeout=20)
+        ok, me, code = call(token, "getMe", timeout=20)
+        bot_username = (me or {}).get("username") if isinstance(me, dict) else None
         if not ok:
             print(f"::error::Telegram недоступний або некоректний TELEGRAM_BOT_TOKEN ({code})")
             return 1
@@ -383,7 +385,8 @@ def main() -> int:
     # Команди й кнопки — після розсилки, щоб /now показував свіжий графік
     if not dry_run and subs.enabled:
         handled = process_updates(
-            token, state, subs, lambda q: queue_schedule_text(options, q), FOOTER
+            token, state, subs, lambda q: queue_schedule_text(options, q), FOOTER,
+            bot_username=bot_username,
         )
         if handled:
             print(f"Оброблено повідомлень від користувачів: {handled}")

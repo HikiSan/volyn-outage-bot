@@ -23,6 +23,8 @@ QUEUE_KEYBOARD = {
     ]
 }
 
+KNOWN_COMMANDS = {"/start", "/cherga", "/queue", "/stop", "/now", "/status", "/help"}
+
 HELP = (
     "Команди:\n"
     "/cherga — обрати або змінити чергу\n"
@@ -38,8 +40,15 @@ def process_updates(
     subs: Subscribers,
     schedule_text: Callable[[str], str],
     footer: str,
+    bot_username: str | None = None,
 ) -> int:
-    """Обробити нові повідомлення. Повертає кількість оброблених оновлень."""
+    """
+    Обробити нові повідомлення. Повертає кількість оброблених оновлень.
+
+    Бота можна додати в груповий чат (напр. чат будинку): там він реагує лише
+    на свої команди (/start, /cherga, /now, /stop або /start@імʼя_бота) і
+    ігнорує звичайну переписку та команди інших ботів.
+    """
     ok, updates, _ = call(token, "getUpdates", {
         "offset": state.get("tg_offset"),
         "timeout": 0,
@@ -80,11 +89,22 @@ def process_updates(
             continue
 
         message = update.get("message") or {}
-        chat_id = (message.get("chat") or {}).get("id")
+        chat = message.get("chat") or {}
+        chat_id = chat.get("id")
         text = (message.get("text") or "").strip()
         if chat_id is None or not text:
             continue
-        command = text.split()[0].split("@")[0].lower()
+        first = text.split()[0]
+        command, _, addressee = first.partition("@")
+        command = command.lower()
+
+        if chat.get("type") in ("group", "supergroup"):
+            # У групі не відповідаємо на звичайні повідомлення сусідів
+            if command not in KNOWN_COMMANDS:
+                continue
+            # /start@ІншийБот — команда іншому боту
+            if addressee and bot_username and addressee.lower() != bot_username.lower():
+                continue
 
         if command == "/start":
             send(chat_id,
