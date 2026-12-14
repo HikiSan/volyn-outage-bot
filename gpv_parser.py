@@ -31,6 +31,11 @@ ROW_STEP = 60
 COLS_PER_HALF = 24
 
 
+# Якщо піксель далі від обох кольорів, ніж чверть відстані між ними, —
+# це не клітинка графіка (змінився макет картинки), і розбір не довіряємо.
+MAX_COLOR_DIST = 25389 // 4  # dist(LIGHT, DARK) == 25389
+
+
 def dist(a: tuple[int, int, int], b: tuple[int, int, int]) -> int:
     return sum((x - y) ** 2 for x, y in zip(a, b))
 
@@ -49,8 +54,14 @@ def parse_image(data: bytes) -> dict[str, str]:
             chars: list[str] = []
             for col in range(COLS_PER_HALF):
                 x = min(width - 1, max(0, int((COL_START + COL_STEP * col) * sx)))
-                pixel = pixels[x, y]
-                chars.append("1" if dist(pixel, DARK) <= dist(pixel, LIGHT) else "0")
+                pixel = pixels[x, y][:3]
+                d_dark, d_light = dist(pixel, DARK), dist(pixel, LIGHT)
+                if min(d_dark, d_light) > MAX_COLOR_DIST:
+                    raise ValueError(
+                        f"Невідомий колір {pixel} у клітинці ({x}, {y}) — "
+                        "схоже, змінився макет графіка"
+                    )
+                chars.append("1" if d_dark <= d_light else "0")
             grid[GROUPS[row]] = grid.get(GROUPS[row], "") + "".join(chars)
 
     if any(len(v) != 48 for v in grid.values()):
@@ -62,6 +73,31 @@ def slot_time(slot: int) -> str:
     """Півгодинний слот (0..48) у форматі HH:MM."""
     minutes = slot * 30
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def off_ranges(row: str) -> list[str]:
+    """'0011100...' -> ['01:00–02:30', ...] — проміжки без світла."""
+    ranges: list[str] = []
+    slot = 0
+    while slot < len(row):
+        if row[slot] != "1":
+            slot += 1
+            continue
+        end = slot
+        while end < len(row) and row[end] == "1":
+            end += 1
+        ranges.append(f"{slot_time(slot)}–{slot_time(end)}")
+        slot = end
+    return ranges
+
+
+def format_schedule(grid: dict[str, str]) -> str:
+    """Повний графік: години без світла для кожної черги."""
+    lines = []
+    for group in GROUPS:
+        ranges = off_ranges(grid.get(group, ""))
+        lines.append(f"• {group}: {', '.join(ranges) if ranges else 'без відключень'}")
+    return "\n".join(lines)
 
 
 def format_diff(old: dict[str, str], new: dict[str, str], max_lines: int = 40) -> str:
