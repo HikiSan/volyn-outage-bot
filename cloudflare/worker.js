@@ -23,17 +23,26 @@ const TOMORROW = "pw_gpv_image_tomorrow";
 const QUEUES = [1, 2, 3, 4, 5, 6].flatMap((n) => [`${n}.1`, `${n}.2`]);
 const COMMANDS = new Set(["/start", "/cherga", "/queue", "/stop", "/now", "/status", "/help"]);
 const FOOTER = "ℹ️ Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan";
-const HELP =
-  "Команди:\n" +
-  "/cherga — обрати або змінити чергу\n" +
-  "/now — графік вашої черги на сьогодні й завтра\n" +
-  "/stop — відписатися\n\n" +
-  "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції.";
+const FIND_QUEUE = "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції.";
 const KEYBOARD = {
   inline_keyboard: [1, 2, 3, 4, 5, 6].map((n) =>
     [`${n}.1`, `${n}.2`].map((q) => ({ text: `Черга ${q}`, callback_data: `q:${q}` }))
   ),
 };
+
+// Кнопки замість команд: [напис, дія]. Ті самі написи — у bot_commands.py
+const NOW = ["📊 Мій графік", "now"];
+const CHANGE = ["🔄 Змінити чергу", "cherga"];
+const STOP = ["🔕 Відписатися", "stop"];
+const BUTTON_COMMANDS = new Map([NOW, CHANGE, STOP].map(([label, action]) => [label, `/${action}`]));
+
+// Кнопки внизу екрана; у групі — під повідомленням, бо звичайного тексту бот там не бачить
+function menuFor(chatId) {
+  const rows = [[NOW], [CHANGE, STOP]];
+  return Number(chatId) < 0
+    ? { inline_keyboard: rows.map((row) => row.map(([text, action]) => ({ text, callback_data: `a:${action}` }))) }
+    : { keyboard: rows.map((row) => row.map(([text]) => ({ text }))), resize_keyboard: true, is_persistent: true };
+}
 
 let botUsername = null; // кеш між запитами
 
@@ -174,6 +183,12 @@ async function handleUpdate(update, env) {
 
 async function onButton(query, env) {
   const chatId = query.message?.chat?.id;
+  const action = (query.data || "").startsWith("a:") ? `/${query.data.slice(2)}` : null;
+  if (chatId !== undefined && [...BUTTON_COMMANDS.values()].includes(action)) {
+    // Кнопка меню в групі — те саме, що відповідна команда
+    await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
+    return onMessage({ chat: query.message.chat, text: action }, env);
+  }
   const queue = (query.data || "").startsWith("q:") ? query.data.slice(2) : null;
   if (chatId === undefined || !QUEUES.includes(queue)) {
     await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
@@ -197,7 +212,8 @@ async function onButton(query, env) {
     text: `✅ Ваша черга: ${queue}`,
   });
   await send(env, chatId,
-    `Готово! Надсилатиму графік черги ${queue} щодня о 06:00 і 21:00, а зміни — одразу.\n\n${await scheduleText(env, queue)}\n\n${HELP}`);
+    `Готово! Надсилатиму графік черги ${queue} щодня о 06:00 і 21:00, а зміни — одразу.\n\n${await scheduleText(env, queue)}`,
+    menuFor(chatId));
 }
 
 async function onMessage(message, env) {
@@ -211,8 +227,9 @@ async function onMessage(message, env) {
     }
     return;
   }
-  const text = (message.text || "").trim();
-  if (!text) return;
+  const typed = (message.text || "").trim();
+  if (!typed) return;
+  const text = BUTTON_COMMANDS.get(typed) || typed;
   const [rawCommand, addressee] = text.split(/\s+/)[0].split("@");
   const command = rawCommand.toLowerCase();
 
@@ -228,7 +245,7 @@ async function onMessage(message, env) {
   if (command === "/start") {
     return send(env, chat.id,
       "Привіт! Я повідомляю про графік відключень світла на Волині " +
-      "і зміни в ньому — лише для вашої черги.\n\nОберіть свою чергу:", KEYBOARD);
+      "і зміни в ньому — лише для вашої черги.\n\nОберіть свою чергу. " + FIND_QUEUE, KEYBOARD);
   }
   if (command === "/cherga" || command === "/queue") {
     return send(env, chat.id, "Оберіть свою чергу:", KEYBOARD);
@@ -237,15 +254,17 @@ async function onMessage(message, env) {
   if (command === "/stop") {
     if (queue) await env.BOT_KV.delete(`sub:${chat.id}`);
     return send(env, chat.id, queue
-      ? "Вас відписано. Повернутися: /start"
-      : "Ви й так не підписані. Підписатися: /start");
+      ? "Вас відписано. Щоб повернутися, оберіть чергу:"
+      : "Ви й так не підписані. Щоб підписатися, оберіть чергу:", KEYBOARD);
   }
   if (command === "/now" || command === "/status") {
     return queue
-      ? send(env, chat.id, `Ваша черга: ${queue}\n\n${await scheduleText(env, queue)}`)
+      ? send(env, chat.id, `Ваша черга: ${queue}\n\n${await scheduleText(env, queue)}`, menuFor(chat.id))
       : send(env, chat.id, "Ви ще не обрали чергу:", KEYBOARD);
   }
-  return send(env, chat.id, (queue ? `Ваша черга: ${queue}\n\n` : "") + HELP, queue ? null : KEYBOARD);
+  return queue
+    ? send(env, chat.id, `Ваша черга: ${queue}\n\nСкористайтеся кнопками нижче 👇`, menuFor(chat.id))
+    : send(env, chat.id, `Оберіть свою чергу. ${FIND_QUEUE}`, KEYBOARD);
 }
 
 // ---------- графік ----------

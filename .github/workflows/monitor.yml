@@ -50,6 +50,13 @@ jobs:
       - name: Встановити залежності
         run: python -m pip install --quiet -r requirements.txt
 
+      - name: Шрифт для картинок
+        # Без шрифту бот теж працює, але надсилає лише текст
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          fc-list | grep -q LiberationSans-Bold || { sudo apt-get update -qq; sudo apt-get install -y -qq fonts-liberation; }
+
       - name: Перевірити оновлення та надіслати в Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

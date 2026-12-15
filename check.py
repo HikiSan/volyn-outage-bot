@@ -24,7 +24,8 @@ from pathlib import Path
 
 import requests
 
-from bot_commands import process_updates
+from bot_commands import menu_for, process_updates
+from card import draw_card
 from gpv_parser import changed_groups, format_diff, format_schedule, off_ranges, parse_image
 from subscribers import Subscribers
 from tg import call
@@ -302,19 +303,16 @@ def send_digest(token: str, subs: Subscribers, owner_id: str, options: dict,
             return False
     sent = 0
     for queue, chat_ids in (subs.by_queue() if subs.enabled else {}).items():
-        text = missing
+        text, card = missing, {}
         if current:
+            card = make_card(key, current, queue, day)
             hours = off_ranges(current["grid"].get(queue, ""))
             text = f"{title}, черга {queue}:\n" + (
                 "без світла: " + ", ".join(hours) if hours else "відключень немає ✅")
         for sub_id in chat_ids:
             if sub_id == owner_id:
                 continue
-            ok, _, code = call(token, "sendMessage", {
-                "chat_id": sub_id,
-                "text": f"{text}\n\n{FOOTER}",
-                "disable_web_page_preview": "true",
-            })
+            ok, code = send_queue(token, sub_id, text, card)
             if ok:
                 sent += 1
             elif code == 403:
@@ -344,22 +342,58 @@ def send_owner(token: str, chat_id: str, label: str, current: dict, text: str, w
     return True
 
 
-def send_subscribers(token: str, subs: Subscribers, owner_id: str, label: str,
+def make_card(key: str, current: dict, queue: str, day: date | None = None) -> dict:
+    """Картинка черги для розсилки; порожній словник — надсилаємо лише текст."""
+    row = (current.get("grid") or {}).get(queue, "")
+    if not SEND_IMAGE or len(row) != 48:
+        return {}
+    if day is None:
+        day = kyiv_day(current.get("date", "")) or now_kyiv().date()
+        if key == TOMORROW:
+            day += timedelta(days=1)
+    try:
+        return {"png": draw_card(queue, row, f"{TRACKED[key]}, {day:%d.%m.%Y}")}
+    except Exception as exc:
+        print(f"::warning::Картинку черги не намальовано, надсилаємо текст: {exc}")
+        return {}
+
+
+def send_queue(token: str, chat_id: str, text: str, card: dict) -> tuple[bool, int | None]:
+    """Картинка з підписом; якщо з нею не вийшло — той самий текст без неї."""
+    text = f"{text}\n\n{FOOTER}"
+    menu = menu_for(chat_id)
+    if card and len(text.encode("utf-16-le")) // 2 <= 1024:  # ліміт підпису Telegram
+        # Файл вантажимо один раз на чергу, далі Telegram бере його за file_id
+        files = None if card.get("id") else {"photo": ("grafik.png", card["png"], "image/png")}
+        ok, result, code = call(token, "sendPhoto", {
+            "chat_id": chat_id, "photo": card.get("id"), "caption": text, "reply_markup": menu,
+        }, files=files)
+        if ok:
+            sizes = result.get("photo") if isinstance(result, dict) else None
+            if sizes:
+                card["id"] = sizes[-1]["file_id"]
+            return True, None
+        if code == 403:
+            return False, code
+    ok, _, code = call(token, "sendMessage", {
+        "chat_id": chat_id, "text": text, "reply_markup": menu, "disable_web_page_preview": "true",
+    })
+    return ok, code
+
+
+def send_subscribers(token: str, subs: Subscribers, owner_id: str, key: str,
                      current: dict, old_grid: dict | None) -> int:
     """Розіслати підписникам лише їхні черги. Повертає кількість надісланих."""
     sent = 0
     for queue, chat_ids in subs.by_queue().items():
-        text = queue_message(label, current, old_grid, queue)
+        text = queue_message(TRACKED[key], current, old_grid, queue)
         if text is None:
             continue
+        card = make_card(key, current, queue)
         for sub_id in chat_ids:
             if sub_id == owner_id:
                 continue  # власник уже отримав повне повідомлення
-            ok, _, code = call(token, "sendMessage", {
-                "chat_id": sub_id,
-                "text": f"{text}\n\n🌐 {PAGE_URL}\n\n{FOOTER}",
-                "disable_web_page_preview": "true",
-            })
+            ok, code = send_queue(token, sub_id, f"{text}\n\n🌐 {PAGE_URL}", card)
             if ok:
                 sent += 1
             elif code == 403:
@@ -457,7 +491,7 @@ def main() -> int:
                 try:
                     if worker.enabled:
                         worker.load()
-                    send_subscribers(token, subs, chat_id, label, current, old_grid)
+                    send_subscribers(token, subs, chat_id, key, current, old_grid)
                 except WorkerError as exc:
                     print(f"::error::{exc}")
                     delivered, failed = False, True

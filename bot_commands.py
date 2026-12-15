@@ -25,13 +25,22 @@ QUEUE_KEYBOARD = {
 
 KNOWN_COMMANDS = {"/start", "/cherga", "/queue", "/stop", "/now", "/status", "/help"}
 
-HELP = (
-    "Команди:\n"
-    "/cherga — обрати або змінити чергу\n"
-    "/now — графік вашої черги на сьогодні й завтра\n"
-    "/stop — відписатися\n\n"
-    "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції."
-)
+FIND_QUEUE = "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції."
+
+# Кнопки замість команд: (напис, дія). Ті самі написи — у cloudflare/worker.js
+ACTIONS = (("📊 Мій графік", "now"), ("🔄 Змінити чергу", "cherga"), ("🔕 Відписатися", "stop"))
+BUTTON_COMMANDS = {label: f"/{action}" for label, action in ACTIONS}
+
+
+def menu_for(chat_id: int | str) -> dict:
+    """Кнопки внизу екрана; у групі — під повідомленням, бо звичайного тексту бот там не бачить."""
+    now, change, stop = ACTIONS
+    if str(chat_id).startswith("-"):
+        return {"inline_keyboard": [
+            [{"text": label, "callback_data": f"a:{action}"} for label, action in row]
+            for row in ((now,), (change, stop))
+        ]}
+    return {"keyboard": [[now[0]], [change[0], stop[0]]], "resize_keyboard": True, "is_persistent": True}
 
 
 def process_updates(
@@ -70,6 +79,48 @@ def process_updates(
             "disable_web_page_preview": "true",
         })
 
+    def handle_message(message):
+        chat = message.get("chat") or {}
+        chat_id = chat.get("id")
+        text = (message.get("text") or "").strip()
+        if chat_id is None or not text:
+            return
+        text = BUTTON_COMMANDS.get(text, text)
+        first = text.split()[0]
+        command, _, addressee = first.partition("@")
+        command = command.lower()
+
+        if chat.get("type") in ("group", "supergroup"):
+            # У групі не відповідаємо на звичайні повідомлення сусідів
+            if command not in KNOWN_COMMANDS:
+                return
+            # /start@ІншийБот — команда іншому боту
+            if addressee and bot_username and addressee.lower() != bot_username.lower():
+                return
+
+        if command == "/start":
+            send(chat_id,
+                 "Привіт! Я повідомляю про графік відключень світла на Волині "
+                 "і зміни в ньому — лише для вашої черги.\n\nОберіть свою чергу. " + FIND_QUEUE + "\n\n" + DELAY_NOTE,
+                 QUEUE_KEYBOARD)
+        elif command in ("/cherga", "/queue"):
+            send(chat_id, "Оберіть свою чергу:", QUEUE_KEYBOARD)
+        elif command == "/stop":
+            removed = subs.remove(chat_id)
+            send(chat_id, "Вас відписано. Щоб повернутися, оберіть чергу:" if removed
+                 else "Ви й так не підписані. Щоб підписатися, оберіть чергу:", QUEUE_KEYBOARD)
+        elif command in ("/now", "/status"):
+            queue = subs.get(chat_id)
+            if queue:
+                send(chat_id, f"Ваша черга: {queue}\n\n{schedule_text(queue)}", menu_for(chat_id))
+            else:
+                send(chat_id, "Ви ще не обрали чергу:", QUEUE_KEYBOARD)
+        else:
+            queue = subs.get(chat_id)
+            send(chat_id, f"Ваша черга: {queue}\n\nСкористайтеся кнопками нижче 👇" if queue
+                 else "Оберіть свою чергу. " + FIND_QUEUE,
+                 menu_for(chat_id) if queue else QUEUE_KEYBOARD)
+
     for update in updates:
         state["tg_offset"] = update["update_id"] + 1
 
@@ -78,6 +129,11 @@ def process_updates(
             data = cq.get("data", "")
             msg = cq.get("message") or {}
             chat_id = (msg.get("chat") or {}).get("id")
+            if chat_id is not None and data in {f"a:{action}" for _, action in ACTIONS}:
+                # Кнопка меню в групі — те саме, що відповідна команда
+                call(token, "answerCallbackQuery", {"callback_query_id": cq["id"]})
+                handle_message({"chat": msg["chat"], "text": f"/{data[2:]}"})
+                continue
             queue = data[2:] if data.startswith("q:") else None
             if chat_id is None or queue not in GROUPS:
                 call(token, "answerCallbackQuery", {"callback_query_id": cq["id"]})
@@ -90,46 +146,9 @@ def process_updates(
                 "text": f"✅ Ваша черга: {queue}",
             })
             send(chat_id,
-                 f"Готово! Надсилатиму графік черги {queue} щодня о 06:00 і 21:00, а зміни — одразу.\n\n{schedule_text(queue)}\n\n{HELP}")
+                 f"Готово! Надсилатиму графік черги {queue} щодня о 06:00 і 21:00, а зміни — одразу.\n\n{schedule_text(queue)}", menu_for(chat_id))
             continue
 
-        message = update.get("message") or {}
-        chat = message.get("chat") or {}
-        chat_id = chat.get("id")
-        text = (message.get("text") or "").strip()
-        if chat_id is None or not text:
-            continue
-        first = text.split()[0]
-        command, _, addressee = first.partition("@")
-        command = command.lower()
-
-        if chat.get("type") in ("group", "supergroup"):
-            # У групі не відповідаємо на звичайні повідомлення сусідів
-            if command not in KNOWN_COMMANDS:
-                continue
-            # /start@ІншийБот — команда іншому боту
-            if addressee and bot_username and addressee.lower() != bot_username.lower():
-                continue
-
-        if command == "/start":
-            send(chat_id,
-                 "Привіт! Я повідомляю про графік відключень світла на Волині "
-                 "і зміни в ньому — лише для вашої черги.\n\nОберіть свою чергу:\n\n" + DELAY_NOTE,
-                 QUEUE_KEYBOARD)
-        elif command in ("/cherga", "/queue"):
-            send(chat_id, "Оберіть свою чергу:", QUEUE_KEYBOARD)
-        elif command == "/stop":
-            removed = subs.remove(chat_id)
-            send(chat_id, "Вас відписано. Повернутися: /start" if removed else "Ви й так не підписані. Підписатися: /start")
-        elif command in ("/now", "/status"):
-            queue = subs.get(chat_id)
-            if queue:
-                send(chat_id, f"Ваша черга: {queue}\n\n{schedule_text(queue)}")
-            else:
-                send(chat_id, "Ви ще не обрали чергу:", QUEUE_KEYBOARD)
-        else:
-            queue = subs.get(chat_id)
-            send(chat_id, (f"Ваша черга: {queue}\n\n" if queue else "") + HELP,
-                 None if queue else QUEUE_KEYBOARD)
+        handle_message(update.get("message") or {})
 
     return len(updates)
