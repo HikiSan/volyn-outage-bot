@@ -2,10 +2,14 @@
  * Миттєві відповіді Telegram-бота (Cloudflare Workers).
  *
  *  - Telegram надсилає сюди кожне повідомлення (webhook), відповідь іде одразу.
- *  - Підписники зберігаються у Workers KV: ключ "sub:<chat_id>", черга в metadata.
+ *  - Підписники зберігаються у Workers KV: ключ "sub:<chat_id>", у metadata —
+ *    до 4 адрес: { p: [["1.1", "🏠 Дім"], ["4.2", "💼 Робота"]] }.
+ *    Старий запис { q: "1.1" } читається як одна адреса «🏠 Дім».
  *  - За Cron Trigger дивимося, чи змінився графік на сайті, і якщо так —
  *    запускаємо GitHub Actions, який розбирає картинку й розсилає зміни.
  *  - О 06:00 і 21:00 за Києвом запускаємо його ж для щоденного графіка.
+ *  - GitHub Actions малює картинки черг і кладе їх сюди (ключ "card:<день>:<черга>"),
+ *    тож на вибір черги й «Мій графік» відповідаємо картинкою.
  *
  * Налаштування в Cloudflare (Settings):
  *   KV binding  BOT_KV
@@ -21,9 +25,22 @@ const TODAY = "pw_gpv_image_today";
 const TOMORROW = "pw_gpv_image_tomorrow";
 
 const QUEUES = [1, 2, 3, 4, 5, 6].flatMap((n) => [`${n}.1`, `${n}.2`]);
-const COMMANDS = new Set(["/start", "/cherga", "/queue", "/stop", "/now", "/status", "/help"]);
-const FOOTER = "ℹ️ Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan";
+const MAX_PLACES = 4;
+const NAME_LIMIT = 24;
+const PRESETS = ["🏠 Дім", "💼 Робота", "👪 Батьки"];
+const LEGACY_NAME = PRESETS[0]; // так називаємо чергу, обрану до появи кількох адрес
+
+const COMMANDS = new Set(["/start", "/add", "/adresy", "/cherga", "/queue", "/stop", "/now", "/status", "/help", "/info"]);
+const PAGE_URL = "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/hrafik-vidkliuchen/pagephp.php";
 const FIND_QUEUE = "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції.";
+// Сайт, примітка й контакт — лише тут, щоб не захаращувати сповіщення. Той самий текст — у check.py
+const INFO_TEXT =
+  "ℹ️ Про бота\n\n" +
+  "Надсилаю графік погодинних відключень світла Волиньобленерго для ваших адрес: " +
+  "щодня о 06:00 (на сьогодні) і о 21:00 (на завтра), а зміни — одразу.\n\n" +
+  `🌐 Графік на сайті: ${PAGE_URL}\n\n` +
+  `🔎 ${FIND_QUEUE}\n\n` +
+  "Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan";
 const KEYBOARD = {
   inline_keyboard: [1, 2, 3, 4, 5, 6].map((n) =>
     [`${n}.1`, `${n}.2`].map((q) => ({ text: `Черга ${q}`, callback_data: `q:${q}` }))
@@ -32,13 +49,19 @@ const KEYBOARD = {
 
 // Кнопки замість команд: [напис, дія]. Ті самі написи — у bot_commands.py
 const NOW = ["📊 Мій графік", "now"];
-const CHANGE = ["🔄 Змінити чергу", "cherga"];
-const STOP = ["🔕 Відписатися", "stop"];
-const BUTTON_COMMANDS = new Map([NOW, CHANGE, STOP].map(([label, action]) => [label, `/${action}`]));
+const ADD = ["➕ Додати адресу", "add"];
+const PLACES = ["⚙️ Мої адреси", "adresy"];
+const INFO = ["ℹ️ Інфо", "info"];
+const BUTTON_COMMANDS = new Map([
+  ...[NOW, ADD, PLACES, INFO].map(([label, action]) => [label, `/${action}`]),
+  // Кнопки зі старого меню, що ще висять у людей
+  ["🔄 Змінити чергу", "/adresy"],
+  ["🔕 Відписатися", "/stop"],
+]);
 
 // Кнопки внизу екрана; у групі — під повідомленням, бо звичайного тексту бот там не бачить
 function menuFor(chatId) {
-  const rows = [[NOW], [CHANGE, STOP]];
+  const rows = [[NOW], [ADD, PLACES], [INFO]];
   return Number(chatId) < 0
     ? { inline_keyboard: rows.map((row) => row.map(([text, action]) => ({ text, callback_data: `a:${action}` }))) }
     : { keyboard: rows.map((row) => row.map(([text]) => ({ text }))), resize_keyboard: true, is_persistent: true };
@@ -95,9 +118,28 @@ function statusPage(env) {
 
 async function api(path, request, env) {
   if (path === "/api/subscribers" && request.method === "GET") {
-    return Response.json({ subs: await listSubs(env) });
+    const places = await listSubs(env);
+    // subs — для старого check.py (лише перша адреса), places — усі адреси
+    const subs = Object.fromEntries(Object.entries(places).map(([id, list]) => [id, list[0][0]]));
+    return Response.json({ subs, places });
   }
   if (request.method !== "POST") return new Response("not found", { status: 404 });
+
+  if (path === "/api/card") {
+    // Картинка черги на день; сама зникне через 3 доби
+    const params = new URL(request.url).searchParams;
+    const day = params.get("day") || "";
+    const queue = params.get("q") || "";
+    const row = params.get("row") || "";
+    const png = await request.arrayBuffer();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !QUEUES.includes(queue) || !/^[0-9]{48}$/.test(row)
+        || png.byteLength < 8 || png.byteLength > 5_000_000) {
+      return new Response("bad card", { status: 400 });
+    }
+    await env.BOT_KV.put(`card:${day}:${queue}`, png, { expirationTtl: 3 * 86400, metadata: { row } });
+    return Response.json({ ok: true });
+  }
+
   const body = await request.json();
 
   if (path === "/api/sync") {
@@ -112,7 +154,9 @@ async function api(path, request, env) {
   if (path === "/api/import") {
     // Перенесення зі старого списку; вибір, уже зроблений тут, не затираємо
     for (const [id, queue] of Object.entries(body.subs || {})) {
-      if (QUEUES.includes(queue) && !(await getSub(env, id))) await setSub(env, id, queue);
+      if (QUEUES.includes(queue) && !(await getPlaces(env, id)).length) {
+        await savePlaces(env, id, [[queue, LEGACY_NAME]]);
+      }
     }
     return Response.json({ ok: true });
   }
@@ -125,14 +169,25 @@ async function api(path, request, env) {
 
 // ---------- підписники ----------
 
-async function getSub(env, chatId) {
-  const { metadata } = await env.BOT_KV.getWithMetadata(`sub:${chatId}`);
-  return metadata ? metadata.q : null;
+// Адреси з metadata: [["1.1", "🏠 Дім"], ...]; назва може бути порожньою
+function placesFrom(metadata) {
+  if (!metadata) return [];
+  if (Array.isArray(metadata.p)) {
+    return metadata.p
+      .filter((place) => Array.isArray(place) && QUEUES.includes(place[0]))
+      .map(([queue, name]) => [queue, String(name || "")]);
+  }
+  return QUEUES.includes(metadata.q) ? [[metadata.q, LEGACY_NAME]] : [];
 }
 
-async function setSub(env, chatId, queue) {
-  if ((await getSub(env, chatId)) === queue) return;
-  await env.BOT_KV.put(`sub:${chatId}`, "1", { metadata: { q: queue } });
+async function getPlaces(env, chatId) {
+  const { metadata } = await env.BOT_KV.getWithMetadata(`sub:${chatId}`);
+  return placesFrom(metadata);
+}
+
+async function savePlaces(env, chatId, places) {
+  if (!places.length) return env.BOT_KV.delete(`sub:${chatId}`);
+  await env.BOT_KV.put(`sub:${chatId}`, "1", { metadata: { p: places } });
 }
 
 async function listSubs(env) {
@@ -140,10 +195,39 @@ async function listSubs(env) {
   let cursor;
   do {
     const page = await env.BOT_KV.list({ prefix: "sub:", cursor });
-    for (const key of page.keys) if (key.metadata) subs[key.name.slice(4)] = key.metadata.q;
+    for (const key of page.keys) {
+      const places = placesFrom(key.metadata);
+      if (places.length) subs[key.name.slice(4)] = places;
+    }
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
   return subs;
+}
+
+function labelOf([queue, name]) {
+  return name ? `${name} — черга ${queue}` : `Черга ${queue}`;
+}
+
+// Адреси з однаковою чергою показуємо разом: Map("1.1" → ["🏠 Дім", "👪 Батьки"])
+function byQueue(places) {
+  const groups = new Map();
+  for (const [queue, name] of places) {
+    if (!groups.has(queue)) groups.set(queue, []);
+    groups.get(queue).push(name);
+  }
+  return groups;
+}
+
+function headerOf(queue, names) {
+  const named = names.filter(Boolean);
+  return named.length ? `${named.join(", ")} — черга ${queue}` : `Черга ${queue}`;
+}
+
+// Своя назва: одним рядком, до 24 символів; без емодзі на початку додаємо 📍
+function cleanName(text) {
+  const name = [...text.replace(/\s+/g, " ").trim()].slice(0, NAME_LIMIT).join("").trim();
+  if (!name) return "";
+  return /^\p{Extended_Pictographic}/u.test(name) ? name : `📍 ${name}`;
 }
 
 // ---------- Telegram ----------
@@ -159,13 +243,72 @@ async function tg(env, method, data) {
   return body;
 }
 
+// Запит із файлами (multipart) — для картинок
+async function tgForm(env, method, fields, files) {
+  const form = new FormData();
+  for (const [name, value] of Object.entries(fields)) {
+    form.append(name, typeof value === "string" ? value : JSON.stringify(value));
+  }
+  for (const [name, png] of Object.entries(files)) {
+    form.append(name, new Blob([png], { type: "image/png" }), `${name}.png`);
+  }
+  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    body: form,
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!body.ok) console.error(`Telegram ${method}: ${body.error_code} ${body.description}`);
+  return body;
+}
+
 function send(env, chatId, text, keyboard) {
   return tg(env, "sendMessage", {
     chat_id: chatId,
-    text: `${text}\n\n${FOOTER}`,
+    text,
     disable_web_page_preview: true,
     ...(keyboard ? { reply_markup: keyboard } : {}),
   });
+}
+
+// Питання, на яке людина відповідає текстом (назва адреси)
+function ask(env, chatId, text) {
+  return tg(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    reply_markup: { force_reply: true, input_field_placeholder: "Наприклад: Квартира" },
+  });
+}
+
+const addPrompt = (queue) =>
+  `✏️ Як назвати адресу з чергою ${queue}? Напишіть назву у відповідь на це повідомлення, наприклад: Квартира.`;
+const renamePrompt = (index, [queue, name]) =>
+  `✏️ Нова назва для адреси №${index + 1} (черга ${queue}), зараз «${name || "без назви"}». ` +
+  "Напишіть її у відповідь на це повідомлення.";
+
+function nameKeyboard(queue) {
+  const button = (text, choice) => ({ text, callback_data: `n:${queue}:${choice}` });
+  return {
+    inline_keyboard: [
+      [button(PRESETS[0], 0), button(PRESETS[1], 1)],
+      [button(PRESETS[2], 2), button("✏️ Своя назва", "c")],
+      [button("Без назви", "-")],
+    ],
+  };
+}
+
+function placesView(places) {
+  const text = places.length
+    ? `Ваші адреси (${places.length} з ${MAX_PLACES}):\n` +
+      places.map((place, i) => `${i + 1}. ${labelOf(place)}`).join("\n") +
+      "\n\n✏️ — перейменувати, 🗑 — прибрати."
+    : "У вас поки немає адрес.";
+  const rows = places.map(([queue, name], i) => [
+    { text: `✏️ ${name || `Черга ${queue}`}`, callback_data: `r:${i}:${queue}` },
+    { text: "🗑", callback_data: `d:${i}:${queue}` },
+  ]);
+  if (places.length < MAX_PLACES) rows.push([{ text: ADD[0], callback_data: "x:add" }]);
+  if (places.length) rows.push([{ text: "🔕 Відписатися від усього", callback_data: "x:stop" }]);
+  return { text, keyboard: { inline_keyboard: rows } };
 }
 
 async function handleUpdate(update, env) {
@@ -181,54 +324,152 @@ async function handleUpdate(update, env) {
   if (update.message) return onMessage(update.message, env);
 }
 
+async function askQueue(env, chatId, places) {
+  if (places.length >= MAX_PLACES) {
+    const view = placesView(places);
+    return send(env, chatId, `Можна мати до ${MAX_PLACES} адрес. Приберіть одну, щоб додати нову.\n\n${view.text}`,
+      view.keyboard);
+  }
+  return send(env, chatId, places.length ? "Оберіть чергу нової адреси:" : "Оберіть свою чергу:", KEYBOARD);
+}
+
+// Додати адресу й показати її графік
+async function addPlace(env, chatId, queue, name) {
+  const places = await getPlaces(env, chatId);
+  const place = [queue, name];
+  if (!places.some(([q, n]) => q === queue && n === name)) {
+    if (places.length >= MAX_PLACES) return askQueue(env, chatId, places);
+    places.push(place);
+    try {
+      await savePlaces(env, chatId, places);
+    } catch (err) {
+      console.error("KV put failed:", err && err.message);
+      return send(env, chatId, "Не вдалося зберегти адресу. Спробуйте трохи пізніше.", menuFor(chatId));
+    }
+  }
+  const more = places.length < MAX_PLACES ? `\nЩе одну адресу можна додати кнопкою «${ADD[0]}».` : "";
+  return sendSchedule(env, chatId, [place],
+    `Готово! ${labelOf(place)}: надсилатиму графік щодня о 06:00 і 21:00, а зміни — одразу.${more}`,
+    menuFor(chatId));
+}
+
 async function onButton(query, env) {
   const chatId = query.message?.chat?.id;
-  const action = (query.data || "").startsWith("a:") ? `/${query.data.slice(2)}` : null;
-  if (chatId !== undefined && [...BUTTON_COMMANDS.values()].includes(action)) {
-    // Кнопка меню в групі — те саме, що відповідна команда
-    await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
-    return onMessage({ chat: query.message.chat, text: action }, env);
-  }
-  const queue = (query.data || "").startsWith("q:") ? query.data.slice(2) : null;
-  if (chatId === undefined || !QUEUES.includes(queue)) {
-    await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
-    return;
-  }
-  try {
-    await setSub(env, chatId, queue);
-  } catch (err) {
-    console.error("KV put failed:", err && err.message);
-    await tg(env, "answerCallbackQuery", {
-      callback_query_id: query.id,
-      text: "Не вдалося зберегти вибір. Спробуйте пізніше.",
-      show_alert: true,
-    });
-    return;
-  }
-  await tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: `Обрано чергу ${queue}` });
-  await tg(env, "editMessageText", {
-    chat_id: chatId,
-    message_id: query.message.message_id,
-    text: `✅ Ваша черга: ${queue}`,
+  const data = query.data || "";
+  const answer = (text, alert) => tg(env, "answerCallbackQuery", {
+    callback_query_id: query.id, ...(text ? { text, show_alert: Boolean(alert) } : {}),
   });
-  await send(env, chatId,
-    `Готово! Надсилатиму графік черги ${queue} щодня о 06:00 і 21:00, а зміни — одразу.\n\n${await scheduleText(env, queue)}`,
-    menuFor(chatId));
+  const edit = (text, keyboard) => tg(env, "editMessageText", {
+    chat_id: chatId, message_id: query.message.message_id, text,
+    ...(keyboard ? { reply_markup: keyboard } : {}),
+  });
+  if (chatId === undefined) return answer();
+  const [kind, first, second] = data.split(":");
+
+  if (kind === "a" && COMMANDS.has(`/${first}`)) {
+    // Кнопка меню в групі — те саме, що відповідна команда
+    await answer();
+    return onMessage({ chat: query.message.chat, text: `/${first}` }, env);
+  }
+  if (data === "x:add") {
+    await answer();
+    return askQueue(env, chatId, await getPlaces(env, chatId));
+  }
+  if (data === "x:stop") {
+    await env.BOT_KV.delete(`sub:${chatId}`);
+    await answer("Вас відписано");
+    await edit("Вас відписано від усіх адрес.");
+    return send(env, chatId, "Щоб повернутися, оберіть чергу:", KEYBOARD);
+  }
+  if ((kind === "q" || kind === "n") && QUEUES.includes(first)) {
+    const places = await getPlaces(env, chatId);
+    const known = kind === "n" && places.some(([q, n]) => q === first && n === (second === "-" ? "" : PRESETS[Number(second)]));
+    if (places.length >= MAX_PLACES && !known) {
+      await answer(`Можна мати до ${MAX_PLACES} адрес`, true);
+      return askQueue(env, chatId, places);
+    }
+  }
+  if (kind === "q" && QUEUES.includes(first)) {
+    // Черга обрана — питаємо назву
+    await answer();
+    return edit(`Черга ${first}. Як назвати цю адресу?`, nameKeyboard(first));
+  }
+  if (kind === "n" && QUEUES.includes(first)) {
+    if (second === "c") {
+      await answer();
+      await edit(`Черга ${first}: напишіть назву у відповідь на наступне повідомлення.`);
+      return ask(env, chatId, addPrompt(first));
+    }
+    const name = second === "-" ? "" : PRESETS[Number(second)];
+    if (name === undefined) return answer();
+    await answer(`Додано: ${labelOf([first, name])}`);
+    await edit(`✅ ${labelOf([first, name])}`);
+    return addPlace(env, chatId, first, name);
+  }
+  if ((kind === "r" || kind === "d") && QUEUES.includes(second)) {
+    const places = await getPlaces(env, chatId);
+    const index = Number(first);
+    if (places[index]?.[0] !== second) {
+      await answer("Список адрес змінився. Відкрийте «⚙️ Мої адреси» ще раз.", true);
+      return;
+    }
+    if (kind === "r") {
+      await answer();
+      return ask(env, chatId, renamePrompt(index, places[index]));
+    }
+    const [removed] = places.splice(index, 1);
+    await savePlaces(env, chatId, places);
+    await answer(`Прибрано: ${labelOf(removed)}`);
+    const view = placesView(places);
+    return edit(view.text, view.keyboard);
+  }
+  return answer();
+}
+
+// Відповідь на питання про назву. true — повідомлення оброблено.
+async function onNameReply(env, chat, typed, question) {
+  if (typed.startsWith("/") || BUTTON_COMMANDS.has(typed)) return false;
+  const adding = question.match(/адресу з чергою (\d\.\d)\?/);
+  const renaming = question.match(/адреси №(\d) \(черга (\d\.\d)\)/);
+  if (!adding && !renaming) return false;
+  const name = cleanName(typed);
+  if (!name) {
+    await send(env, chat.id, "Назва порожня. Спробуйте ще раз.", menuFor(chat.id));
+    return true;
+  }
+  if (adding) {
+    await addPlace(env, chat.id, adding[1], name);
+    return true;
+  }
+  const places = await getPlaces(env, chat.id);
+  const index = Number(renaming[1]) - 1;
+  if (places[index]?.[0] !== renaming[2]) {
+    await send(env, chat.id, "Список адрес змінився. Відкрийте «⚙️ Мої адреси» ще раз.", menuFor(chat.id));
+    return true;
+  }
+  places[index] = [renaming[2], name];
+  await savePlaces(env, chat.id, places);
+  await send(env, chat.id, `✅ Тепер це «${labelOf(places[index])}».`, menuFor(chat.id));
+  return true;
 }
 
 async function onMessage(message, env) {
   const chat = message.chat;
   if (message.migrate_to_chat_id) {
     // Група стала супергрупою й отримала новий id
-    const queue = await getSub(env, chat.id);
-    if (queue) {
-      await setSub(env, message.migrate_to_chat_id, queue);
+    const places = await getPlaces(env, chat.id);
+    if (places.length) {
+      await savePlaces(env, message.migrate_to_chat_id, places);
       await env.BOT_KV.delete(`sub:${chat.id}`);
     }
     return;
   }
   const typed = (message.text || "").trim();
   if (!typed) return;
+
+  const question = message.reply_to_message;
+  if (question?.from?.is_bot && question.text && (await onNameReply(env, chat, typed, question.text))) return;
+
   const text = BUTTON_COMMANDS.get(typed) || typed;
   const [rawCommand, addressee] = text.split(/\s+/)[0].split("@");
   const command = rawCommand.toLowerCase();
@@ -242,28 +483,40 @@ async function onMessage(message, env) {
     }
   }
 
+  const places = await getPlaces(env, chat.id);
+  if (command === "/info" || command === "/help") {
+    return send(env, chat.id, INFO_TEXT, places.length ? menuFor(chat.id) : KEYBOARD);
+  }
   if (command === "/start") {
+    if (places.length) {
+      return send(env, chat.id,
+        "Привіт! Ваші адреси:\n" + places.map(labelOf).join("\n") + "\n\nСкористайтеся кнопками нижче 👇",
+        menuFor(chat.id));
+    }
     return send(env, chat.id,
       "Привіт! Я повідомляю про графік відключень світла на Волині " +
-      "і зміни в ньому — лише для вашої черги.\n\nОберіть свою чергу. " + FIND_QUEUE, KEYBOARD);
+      "і зміни в ньому — лише для ваших черг. Можна додати до 4 адрес: дім, роботу, батьків.\n\n" +
+      "Оберіть чергу першої адреси. " + FIND_QUEUE, KEYBOARD);
   }
-  if (command === "/cherga" || command === "/queue") {
-    return send(env, chat.id, "Оберіть свою чергу:", KEYBOARD);
+  if (command === "/add") return askQueue(env, chat.id, places);
+  if (command === "/adresy" || command === "/cherga" || command === "/queue") {
+    if (!places.length) return send(env, chat.id, "Оберіть свою чергу:", KEYBOARD);
+    const view = placesView(places);
+    return send(env, chat.id, view.text, view.keyboard);
   }
-  const queue = await getSub(env, chat.id);
   if (command === "/stop") {
-    if (queue) await env.BOT_KV.delete(`sub:${chat.id}`);
-    return send(env, chat.id, queue
-      ? "Вас відписано. Щоб повернутися, оберіть чергу:"
+    if (places.length) await env.BOT_KV.delete(`sub:${chat.id}`);
+    return send(env, chat.id, places.length
+      ? "Вас відписано від усіх адрес. Щоб повернутися, оберіть чергу:"
       : "Ви й так не підписані. Щоб підписатися, оберіть чергу:", KEYBOARD);
   }
   if (command === "/now" || command === "/status") {
-    return queue
-      ? send(env, chat.id, `Ваша черга: ${queue}\n\n${await scheduleText(env, queue)}`, menuFor(chat.id))
+    return places.length
+      ? sendSchedule(env, chat.id, places, "📊 Ваш графік", menuFor(chat.id))
       : send(env, chat.id, "Ви ще не обрали чергу:", KEYBOARD);
   }
-  return queue
-    ? send(env, chat.id, `Ваша черга: ${queue}\n\nСкористайтеся кнопками нижче 👇`, menuFor(chat.id))
+  return places.length
+    ? send(env, chat.id, "Скористайтеся кнопками нижче 👇", menuFor(chat.id))
     : send(env, chat.id, `Оберіть свою чергу. ${FIND_QUEUE}`, KEYBOARD);
 }
 
@@ -282,16 +535,69 @@ function offRanges(row) {
   return ranges;
 }
 
-async function scheduleText(env, queue) {
-  const options = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
+function scheduleLines(options, queue) {
   return [[TODAY, "Сьогодні", "немає даних"], [TOMORROW, "Завтра", "графіка ще немає"]]
     .map(([key, name, empty]) => {
       const row = options[key]?.grid?.[queue];
       if (!row) return `${name}: ${empty}`;
       const hours = offRanges(row);
       return `${name}: ` + (hours.length ? `без світла ${hours.join(", ")}` : "відключень немає ✅");
-    })
-    .join("\n");
+    });
+}
+
+// Дата за Києвом: "2026-12-15"; offset — скільки днів додати
+function kyivDate(offset = 0) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Kiev", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date(Date.now() + offset * 86400000));
+}
+
+// Картинки черги на сьогодні й завтра. Беремо лише ті, що збігаються з чинним
+// графіком: якщо новий графік ще не розібрали, застарілої картинки не показуємо.
+async function queueCards(env, queue, options) {
+  const rows = new Set([TODAY, TOMORROW].map((key) => options[key]?.grid?.[queue]).filter(Boolean));
+  const cards = [];
+  for (const [offset, when] of [[0, "сьогодні"], [1, "завтра"]]) {
+    const { value, metadata } = await env.BOT_KV.getWithMetadata(`card:${kyivDate(offset)}:${queue}`, "arrayBuffer");
+    if (value && metadata && rows.has(metadata.row)) cards.push({ png: value, when });
+  }
+  return cards;
+}
+
+// Графік адрес: картинки (одна — з підписом, кілька — альбомом) і текст; без картинок — лише текст
+async function sendSchedule(env, chatId, places, intro, keyboard) {
+  const options = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
+  const groups = byQueue(places);
+  const sections = [...groups].map(([queue, names]) =>
+    `${headerOf(queue, names)}\n${scheduleLines(options, queue).join("\n")}`);
+  const text = [intro, ...sections].filter(Boolean).join("\n\n");
+
+  let cards = [];
+  try {
+    for (const [queue, names] of groups) {
+      const short = names.filter(Boolean).join(", ") || `Черга ${queue}`;
+      for (const card of await queueCards(env, queue, options)) cards.push({ ...card, caption: `${short} · ${card.when}` });
+    }
+  } catch (err) {
+    console.error("cards failed:", err && err.message);
+    cards = [];
+  }
+  cards = cards.slice(0, 10); // більше в альбом Telegram не бере
+
+  const caption = text;
+  if (cards.length === 1) {
+    const fits = caption.length <= 1000;
+    const sent = await tgForm(env, "sendPhoto", {
+      chat_id: String(chatId),
+      ...(fits ? { caption, reply_markup: keyboard } : { caption: cards[0].caption }),
+    }, { photo: cards[0].png });
+    if (sent.ok && fits) return sent;
+  } else if (cards.length > 1) {
+    const media = cards.map((card, i) => ({ type: "photo", media: `attach://card${i}`, caption: card.caption }));
+    const files = Object.fromEntries(cards.map((card, i) => [`card${i}`, card.png]));
+    await tgForm(env, "sendMediaGroup", { chat_id: String(chatId), media }, files);
+  }
+  return send(env, chatId, text, keyboard);
 }
 
 // Чи час щоденного графіка. Повторюємо пів години, доки GitHub не підтвердить розсилку.
