@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -82,8 +82,6 @@ try:
 
     KYIV_TZ = ZoneInfo("Europe/Kyiv")
 except Exception:
-    from datetime import timezone
-
     KYIV_TZ = timezone.utc
 
 
@@ -166,6 +164,26 @@ def kyiv_day(iso_date: str) -> date | None:
         return None
 
 
+# Ім'я файлу картинки на сайті починається з PHP uniqid: перші 8 hex-цифр — справжній час
+# завантаження (Unix-секунди). Поле "date" для цього не годиться: хвилини в ньому — сміття
+# (10:10, 11:11, 18:06, 21:09…), а час підписано як UTC, хоча він київський.
+UNIQID = re.compile(r"/([0-9a-f]{8})[0-9a-f]{5}_")
+
+
+def uploaded_at(item: dict | None) -> datetime | None:
+    """Коли графік справді з'явився на сайті (київський час)."""
+    item = item or {}
+    found = UNIQID.search(item.get("value") or "")
+    if found:
+        return datetime.fromtimestamp(int(found.group(1), 16), timezone.utc).astimezone(KYIV_TZ)
+    return published_at(item.get("date", ""))
+
+
+def item_day(item: dict | None) -> date | None:
+    moment = uploaded_at(item)
+    return moment.date() if moment else None
+
+
 def published_at(iso_date: str) -> datetime | None:
     """Коли графік оновили на сайті, за київським часом."""
     try:
@@ -178,14 +196,14 @@ def published_at(iso_date: str) -> datetime | None:
     return local
 
 
-def times_line(iso_date: str) -> str:
-    """Останній рядок сповіщення: коли графік оновили на сайті й коли бот його надіслав."""
+def times_line(item: dict | None) -> str:
+    """Останній рядок сповіщення: коли графік з'явився на сайті й коли бот його надіслав."""
     sent = now_kyiv()
 
     def short(moment: datetime) -> str:
         return f"о {moment:%H:%M}" if moment.date() == sent.date() else f"{moment:%d.%m} о {moment:%H:%M}"
 
-    published = published_at(iso_date)
+    published = uploaded_at(item)
     return f"🕓 Графік оновлено {short(published) if published else '(невідомо коли)'}, надіслано {short(sent)}"
 
 
@@ -200,7 +218,7 @@ def is_new_day(previous: dict | None, current: dict) -> bool:
     """Чи опубліковано графік уже в інший (київський) день, ніж попередній."""
     if not previous:
         return True
-    old, new = kyiv_day(previous.get("date", "")), kyiv_day(current["date"])
+    old, new = item_day(previous), item_day(current)
     return old is None or new is None or old != new
 
 
@@ -235,7 +253,7 @@ def build_message(
     (None, ...) — надсилати нічого не треба (у клітинках нічого не змінилося).
     """
     new_grid = current["grid"]
-    head = times_line(current.get("date", ""))
+    head = times_line(current)
 
     old_grid = None
     if baseline:
@@ -301,7 +319,7 @@ def digest_source(options: dict, key: str, today: date) -> dict | None:
     """Розпізнаний графік саме на потрібний день; застарілий не повертаємо."""
     def published(option_key: str, day: date) -> dict | None:
         item = options.get(option_key)
-        fresh = item and item.get("grid") and kyiv_day(item.get("date", "")) == day
+        fresh = item and item.get("grid") and item_day(item) == day
         return item if fresh else None
 
     if key == TOMORROW:
@@ -481,7 +499,7 @@ def send_subscribers(token: str, cf: Cloudflare, key: str, current: dict, old_gr
     texts = {queue: text for queue in sorted(queues)
              if (text := queue_message(TRACKED[key], current, old_grid, queue))}
     cards = {queue: make_card(key, current, queue) for queue in texts}
-    times = times_line(current.get("date", ""))
+    times = times_line(current)
 
     def deliver(chat_id: str, places: list) -> tuple[int, bool]:
         count = 0
@@ -510,7 +528,7 @@ def send_digest(token: str, cf: Cloudflare, owner_id: str, options: dict, key: s
     title = f"{'☀️' if morning else '🌙'} {TRACKED[key]}, {day:%d.%m}"
     current = digest_source(options, key, now.date())
     missing = f"{title}: ще не опубліковано. Напишу, щойно зʼявиться."
-    times = times_line(current.get("date", "")) if current else ""
+    times = times_line(current) if current else ""
 
     if owner_id and not cf.places(owner_id):
         text = f"{title}: години без світла\n\n{format_schedule(current['grid'])}\n\n{times}" if current else missing
@@ -527,7 +545,7 @@ def send_digest(token: str, cf: Cloudflare, owner_id: str, options: dict, key: s
     def times_for(groups: dict) -> str:
         """Час оновлення графіка кожної області, де є адреси людини."""
         known = [region for region in REGIONS if sources[region] and any(region_of(q) == region for q in groups)]
-        lines = [times_line(sources[region].get("date", "")) for region in known]
+        lines = [times_line(sources[region]) for region in known]
         if len(lines) > 1:
             lines = [f"{REGIONS[region]}: {line}" for region, line in zip(known, lines)]
         return "\n".join(lines)
@@ -567,7 +585,7 @@ def card_days(options: dict, today: date) -> dict[str, dict[str, str]]:
     days = {}
     for key in (TOMORROW, TODAY):  # «сьогодні» важливіше за вчорашній «завтра»
         item = options.get(key) or {}
-        published = kyiv_day(item.get("date", ""))
+        published = item_day(item)
         if not item.get("grid") or not published:
             continue
         day = published + timedelta(days=1 if key == TOMORROW else 0)
