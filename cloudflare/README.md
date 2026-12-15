@@ -1,6 +1,6 @@
 # Миттєві відповіді через Cloudflare Workers
 
-Cloudflare приймає команди й кнопки (відповідь за 1–2 секунди) і кожні 3 хвилини
+Cloudflare приймає команди й кнопки (відповідь за 1–2 секунди) і щохвилини
 дивиться, чи змінився графік. Якщо змінився — запускає GitHub Actions, який
 розбирає картинку й розсилає повідомлення. О 06:00 і 21:00 за Києвом так само
 запускається щоденний графік.
@@ -44,7 +44,7 @@ Fine-grained tokens → Generate new token**:
   - `TELEGRAM_BOT_TOKEN` — токен від @BotFather
   - `WORKER_KEY` — ключ із кроку 1
   - `GITHUB_TOKEN` — токен із кроку 2
-- **Triggers → Cron Triggers → Add:** `*/3 * * * *`
+- **Triggers → Cron Triggers → Add:** `* * * * *` (щохвилини)
 
 Після змін натисніть **Deploy**, якщо Cloudflare попросить.
 
@@ -61,9 +61,4 @@ Fine-grained tokens → Generate new token**:
 - `WORKER_KEY` — той самий ключ із кроку 1
 
 Потім **Actions → Моніторинг графіка відключень → Run workflow**. Цей запуск сам
-перемкне Telegram на Cloudflare і перенесе наявних підписників.
-
-## Як повернутися до старого режиму
-
-Видаліть секрет `WORKER_URL` на GitHub і запустіть workflow. Бот знову відповідатиме
-під час запусків Actions, але підписникам доведеться обрати чергу заново.
+перемкне Telegram на Cloudflare.
