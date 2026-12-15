@@ -59,6 +59,10 @@ DIGESTS = (
     ("morning", 6, 8, TODAY),
     ("evening", 21, 23, TOMORROW),
 )
+# Сайт інколи оголошує графік раніше, ніж картинка справді готова.
+RETRY_DELAYS = (5, 10, 15)  # паузи між спробами в межах одного запуску, с
+WARN_AFTER = 3  # після стількох невдалих запусків кажемо, що картинку не розібрати
+GIVE_UP_AFTER = 40  # і після стількох припиняємо спроби (близько 2 годин)
 NO_CHANGES = "Клітинки графіка не змінилися"
 FOOTER = "ℹ️ Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan"
 
@@ -111,17 +115,24 @@ def image_url(value: str) -> str:
 
 def fetch_grid(value: str) -> dict[str, str]:
     """Завантажити PNG і розібрати його на черги/півгодини."""
-    response = requests.get(image_url(value), timeout=40)
+    response = requests.get(image_url(value), timeout=40, headers={"Cache-Control": "no-cache"})
     response.raise_for_status()
+    if not response.content.startswith(b"\x89PNG"):
+        kind = response.headers.get("Content-Type", "?")
+        raise ValueError(f"замість PNG прийшло {kind}, {len(response.content)} байт")
     return parse_image(response.content)
 
 
 def try_grid(value: str, what: str) -> dict[str, str] | None:
-    try:
-        return fetch_grid(value)
-    except Exception as exc:
-        print(f"::warning::Не вдалося розібрати {what}: {exc}")
-        return None
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            return fetch_grid(value)
+        except Exception as exc:
+            error = exc
+        if delay is not None:
+            time.sleep(delay)
+    print(f"::warning::Не вдалося розібрати {what}: {error}")
+    return None
 
 
 def kyiv_day(iso_date: str) -> date | None:
@@ -136,7 +147,10 @@ def fmt_date(iso_date: str) -> str:
         return "невідомо"
     try:
         dt = datetime.fromisoformat(iso_date.replace("Z", "+00:00"))
-        return dt.astimezone(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
+        local = dt.astimezone(KYIV_TZ)
+        if local > now_kyiv() + timedelta(minutes=5):
+            local = dt  # сайт інколи підписує київський час як UTC — «майбутнього» не буває
+        return local.strftime("%d.%m.%Y %H:%M")
     except ValueError:
         return iso_date
 
@@ -289,13 +303,14 @@ def digest_source(options: dict, key: str, today: date) -> dict | None:
 
 
 def send_digest(token: str, subs: Subscribers, owner_id: str, options: dict,
-                key: str, now: datetime) -> bool:
+                key: str, now: datetime, unreadable: bool = False) -> bool:
     """Щоденний графік: власнику — всі черги, підписникам — лише їхня."""
     morning = key == TODAY
     day = now.date() if morning else now.date() + timedelta(days=1)
     title = f"{'☀️' if morning else '🌙'} {TRACKED[key]}, {day:%d.%m}"
-    current = digest_source(options, key, now.date())
-    missing = f"{title}: ще не опубліковано. Напишу, щойно зʼявиться."
+    current = None if unreadable else digest_source(options, key, now.date())
+    missing = (f"{title}: не вдалося розібрати картинку, дивіться на сайті.\n🌐 {PAGE_URL}" if unreadable
+               else f"{title}: ще не опубліковано. Напишу, щойно зʼявиться.")
 
     if owner_id:
         text = f"{title}: години без світла\n\n{format_schedule(current['grid'])}" if current else missing
@@ -348,7 +363,7 @@ def make_card(key: str, current: dict, queue: str, day: date | None = None) -> d
     if not SEND_IMAGE or len(row) != 48:
         return {}
     if day is None:
-        day = kyiv_day(current.get("date", "")) or now_kyiv().date()
+        day = now_kyiv().date()
         if key == TOMORROW:
             day += timedelta(days=1)
     try:
@@ -436,6 +451,7 @@ def main() -> int:
     options = state["options"]
     first_run = not options
     owner_done = state.setdefault("owner_done", {})
+    unread = state.setdefault("unread", {})  # графіки, картинку яких поки не розібрали
     fetched_any = False
     sent_any = False
 
@@ -452,6 +468,7 @@ def main() -> int:
             # щоб наступна публікація прийшла як новий графік
             if options.pop(key, None) is not None:
                 print(f"{label}: графік прибрано з сайту")
+            unread.pop(key, None)
             continue
 
         previous = options.get(key)
@@ -460,6 +477,7 @@ def main() -> int:
                 # Стан без розпізнаних годин (старша версія або збій завантаження) —
                 # доповнюємо, інакше /now показував би «немає даних»
                 previous["grid"] = try_grid(previous["value"], f"зображення {key}")
+            unread.pop(key, None)
             continue  # нічого не змінилося — навіть картинку не завантажуємо
 
         current["grid"] = try_grid(current["value"], f"зображення {key}")
@@ -468,6 +486,25 @@ def main() -> int:
             # Найперший запуск — лише запам'ятовуємо стан без спаму
             options[key] = current
             continue
+
+        stamp = f"{current['value']}|{current['date']}"
+        fails = 0
+        if current["grid"]:
+            unread.pop(key, None)
+        else:
+            # Новий графік не приймаємо, доки не розберемо: Cloudflare бачить, що він
+            # відрізняється від збереженого, і запускає нас знову кожні 3 хвилини
+            known = unread.get(key, {})
+            fails = known.get("count", 0) + 1 if known.get("stamp") == stamp else 1
+            unread[key] = {"stamp": stamp, "count": fails}
+            if fails >= GIVE_UP_AFTER:
+                options[key] = current
+                unread.pop(key)
+                continue
+            if fails != WARN_AFTER:
+                print(f"{label}: картинка ще не готова, спроба {fails}")
+                continue
+            stamp += "|unread"  # попередження не має замінити власнику сам графік
 
         baseline, rollover = pick_baseline(key, current, options)
         text, with_image, old_grid = build_message(label, current, baseline, rollover)
@@ -483,7 +520,6 @@ def main() -> int:
         else:
             # Спершу власник: якщо Telegram недоступний, нікому не надсилаємо й
             # повторимо наступного разу (без дублів для підписників)
-            stamp = f"{current['value']}|{current['date']}"
             delivered = (not chat_id or owner_done.get(key) == stamp
                          or send_owner(token, chat_id, label, current, text, with_image))
             if delivered and subs.enabled:
@@ -498,11 +534,18 @@ def main() -> int:
             sent_any = sent_any or delivered
 
         if delivered:
-            options[key] = current
+            if not fails:
+                options[key] = current
             owner_done.pop(key, None)
         else:
             # Стан не оновлюємо — наступний запуск спробує надіслати ще раз
+            if fails:
+                unread[key]["count"] -= 1
             print(f"::warning::{label}: не надіслано, повторимо наступного разу")
+
+    # Якщо новий графік так і не розібрали, старий за чинний не видаємо
+    hidden = {key for key, item in unread.items() if item["count"] >= WARN_AFTER}
+    visible = {key: {**item, "grid": None} if key in hidden else item for key, item in options.items()}
 
     # Щоденний графік о 06:00 і 21:00 — після змін, щоб був найсвіжішим
     now = now_kyiv()
@@ -512,7 +555,7 @@ def main() -> int:
         try:
             if worker.enabled:
                 worker.load()
-            if send_digest(token, subs, chat_id, options, key, now):
+            if send_digest(token, subs, chat_id, options, key, now, key in hidden):
                 state.setdefault("digest", {})[name] = now.date().isoformat()
                 sent_any = True
         except WorkerError as exc:
@@ -522,7 +565,7 @@ def main() -> int:
     # Команди й кнопки — після розсилки, щоб /now показував свіжий графік
     if not dry_run and worker.enabled:
         try:
-            worker.sync(options, state.get("digest", {}))
+            worker.sync(visible, state.get("digest", {}))
             moved = worker.import_from(local_subs)
             if moved:
                 print(f"Перенесено підписників у Cloudflare: {moved}")
@@ -532,7 +575,7 @@ def main() -> int:
             failed = True
     elif not dry_run and subs.enabled:
         handled = process_updates(
-            token, state, subs, lambda q: queue_schedule_text(options, q), FOOTER,
+            token, state, subs, lambda q: queue_schedule_text(visible, q), FOOTER,
             bot_username=bot_username,
         )
         if handled:
@@ -540,6 +583,8 @@ def main() -> int:
 
     if not owner_done:
         del state["owner_done"]
+    if not unread:
+        del state["unread"]
     save_state(state)
     try:
         if subs.save():
