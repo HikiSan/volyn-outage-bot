@@ -8,6 +8,7 @@
  *  - Щохвилини (Cron Trigger) дивимося, чи змінився графік на сайті, і якщо так —
  *    запускаємо GitHub Actions, який розбирає картинку й розсилає зміни.
  *  - О 06:00 і 21:00 за Києвом запускаємо його ж для щоденного графіка.
+ *  - За 15 хв до вимкнення й увімкнення світла нагадуємо про це (remind).
  *  - GitHub Actions малює картинки черг і кладе їх сюди (ключ "card:<день>:<черга>"),
  *    тож на вибір черги й «Мій графік» відповідаємо картинкою.
  *
@@ -45,7 +46,8 @@ const FIND_QUEUE = "Свою чергу можна дізнатися за ад�
 const INFO_TEXT =
   "ℹ️ Про бота\n\n" +
   "Надсилаю графік погодинних відключень світла Волиньобленерго для ваших адрес: " +
-  "щодня о 06:00 (на сьогодні) і о 21:00 (на завтра), а зміни — одразу.\n\n" +
+  "щодня о 06:00 (на сьогодні) і о 21:00 (на завтра), а зміни — одразу. " +
+  "За 15 хвилин до вимкнення й увімкнення світла за графіком — нагадаю.\n\n" +
   `🌐 Графік на сайті: ${PAGE_URL}\n\n` +
   `🔎 ${FIND_QUEUE}\n\n` +
   "Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan";
@@ -111,6 +113,12 @@ export default {
   },
 
   async scheduled(event, env) {
+    try {
+      await remind(event, env);
+    } catch (err) {
+      // Нагадування не має зупинити перевірку графіка
+      console.error("remind failed:", err && err.message);
+    }
     await checkSchedule(event, env);
   },
 };
@@ -351,7 +359,7 @@ async function addPlace(env, chatId, queue, name) {
   }
   const more = places.length < MAX_PLACES ? `\nЩе одну адресу можна додати кнопкою «${ADD[0]}».` : "";
   return sendSchedule(env, chatId, [place],
-    `Готово! ${labelOf(place)}: надсилатиму графік щодня о 06:00 і 21:00, а зміни — одразу.${more}`,
+    `Готово! ${labelOf(place)}: надсилатиму графік щодня о 06:00 і 21:00, зміни — одразу, а за 15 хв до вимкнення й увімкнення світла — нагадування.${more}`,
     menuFor(chatId));
 }
 
@@ -646,6 +654,92 @@ async function sendGeneral(env, chatId, keyboard) {
     });
   }
   return send(env, chatId, text, keyboard);
+}
+
+// ---------- нагадування за 15 хв ----------
+
+const REMIND_BEFORE = 15; // хв до вимкнення чи увімкнення
+// Безкоштовний Cloudflare дозволяє до 50 зовнішніх запитів за один запуск, тому надсилаємо
+// частинами: перші 40 людей — за 15 хв, наступні 40 — за 14 хв і так далі (до 400 людей).
+const REMIND_BATCH = 40;
+const REMIND_BATCHES = 10;
+
+const addDays = (day, count) => new Date(Date.parse(day) + count * 86400000).toISOString().slice(0, 10);
+
+function kyivMoment(ms) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Europe/Kiev", hourCycle: "h23",
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+    }).formatToParts(new Date(ms)).map((p) => [p.type, p.value])
+  );
+  return { day: `${parts.year}-${parts.month}-${parts.day}`, slot: Number(parts.hour) * 2 + (parts.minute >= "30" ? 1 : 0) };
+}
+
+// Графік саме на потрібний день; якщо його немає або він застарів — null, тоді не нагадуємо
+function gridFor(options, day, now) {
+  const published = (item) => {
+    const at = Date.parse(item?.date || "");
+    if (!item?.grid || Number.isNaN(at)) return null;
+    // Сайт інколи підписує київський час як UTC — «майбутнього» не буває
+    return at > now + 300_000 ? item.date.slice(0, 10) : kyivMoment(at).day;
+  };
+  if (published(options[TODAY]) === day) return options[TODAY].grid;
+  if (published(options[TOMORROW]) === addDays(day, -1)) return options[TOMORROW].grid;
+  return null;
+}
+
+const slotTime = (slot) =>
+  slot === 48 ? "24:00" : `${String((slot % 48) >> 1).padStart(2, "0")}:${slot % 2 ? "30" : "00"}`;
+
+// Текст про чергу, якщо о slot світло за графіком вимкнуть або увімкнуть; інакше null.
+// before, row, after — рядки черги за попередній, цей і наступний день (можуть бути відсутні).
+function reminderText(queue, slot, before, row, after, minutes) {
+  const previous = slot ? row?.[slot - 1] : before?.[47];
+  if (!row || !previous || row[slot] === previous) return null;
+  const days = row + (after || "");
+  if (row[slot] === "1") {
+    const end = days.indexOf("0", slot);
+    return `⚠️ Через ${minutes} хв за графіком вимкнуть світло, черга ${queue}\n` +
+      `Без світла: ${slotTime(slot)}–${slotTime(end < 0 ? days.length % 96 || 48 : end)}`;
+  }
+  const next = days.indexOf("1", slot);
+  return `💡 Через ${minutes} хв за графіком увімкнуть світло, черга ${queue}\n` +
+    `Увімкнення о ${slotTime(slot)}` +
+    (next < 0 ? "" : `, наступне відключення ${next < 48 ? "" : "завтра "}о ${slotTime(next % 48)}`);
+}
+
+async function remind(event, env) {
+  // Графік ділиться на півгодини, тож нагадування починаються о :15 і :45
+  const batch = (new Date(event.scheduledTime).getUTCMinutes() + REMIND_BEFORE) % 30;
+  if (batch >= REMIND_BATCHES) return;
+  const minutes = REMIND_BEFORE - batch;
+  const { day, slot } = kyivMoment(event.scheduledTime + minutes * 60000);
+
+  const options = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
+  const [before, grid, after] = [-1, 0, 1].map((shift) => gridFor(options, addDays(day, shift), event.scheduledTime));
+  const texts = new Map();
+  for (const queue of QUEUES) {
+    const text = reminderText(queue, slot, before?.[queue], grid?.[queue], after?.[queue], minutes);
+    if (text) texts.set(queue, text);
+  }
+  if (!texts.size) return;
+
+  const letters = [];
+  for (const [chatId, places] of Object.entries(await listSubs(env))) {
+    const sections = [...byQueue(places)]
+      .filter(([queue, names]) => texts.has(queue) && !names.every((name) => name && isCat(name)))
+      .map(([queue, names]) => [names.filter(Boolean).join(", "), texts.get(queue)].filter(Boolean).join("\n"));
+    if (sections.length) letters.push([chatId, sections.join("\n\n")]);
+  }
+  await Promise.all(letters.slice(batch * REMIND_BATCH, (batch + 1) * REMIND_BATCH).map(async ([chatId, text]) => {
+    try {
+      const sent = await send(env, chatId, text);
+      if (sent.error_code === 403) await env.BOT_KV.delete(`sub:${chatId}`); // бота заблокували
+    } catch (err) {
+      console.error("reminder failed:", err && err.message);
+    }
+  }));
 }
 
 // Чи час щоденного графіка. Повторюємо пів години, доки GitHub не підтвердить розсилку.
