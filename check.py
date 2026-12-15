@@ -348,6 +348,10 @@ def main() -> int:
 
         previous = options.get(key)
         if unchanged(previous, current):
+            if not previous.get("grid"):
+                # Стан без розпізнаних годин (старша версія або збій завантаження) —
+                # доповнюємо, інакше /now показував би «немає даних»
+                previous["grid"] = try_grid(previous["value"], f"зображення {key}")
             continue  # нічого не змінилося — навіть картинку не завантажуємо
 
         current["grid"] = try_grid(current["value"], f"зображення {key}")
