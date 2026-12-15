@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from gpv_parser import off_ranges
+from gpv_parser import GROUPS, off_ranges, slot_time
 
 # Шрифт лежить у репозиторії (fonts/, ліцензія SIL OFL) — нічого не треба встановлювати.
 # Запасні: Arial на Windows або системний Liberation Sans; розміри літер однакові.
@@ -77,6 +77,39 @@ def draw_card(queue: str, row: str, title: str) -> bytes:
         d.text((x + 50, y + 26), label, font=legend, fill=INK, anchor="lm")
     d.text((right, y + 26), "@Hikisan", font=legend, fill=MUTED, anchor="rm")
 
+    return _png(img.crop((0, 0, WIDTH, y + 100)))
+
+
+def draw_overview(rows: list[str], heading: str, title: str) -> bytes:
+    """PNG з усіма 12 чергами області: рядок — черга, клітинка — півгодини."""
+    left, right, top, step = MARGIN + 96, WIDTH - MARGIN, 250, 62
+    cell = (right - left) / 48
+    bottom = top + step * len(rows)
+    img = Image.new("RGB", (WIDTH, bottom + 150), BACK)
+    d = ImageDraw.Draw(img)
+    d.text((MARGIN, 50), heading, font=_font(56), fill=INK)
+    d.text((MARGIN, 128), title, font=_font(38, False), fill=MUTED)
+    small = _font(28, False)
+    for hour in range(0, 25, 3):
+        x = left + hour * 2 * cell
+        anchor = {0: "la", 24: "ra"}.get(hour, "ma")
+        d.text((x, top - 40), slot_time(hour * 2)[:2], font=small, fill=MUTED, anchor=anchor)
+    for i, (group, row) in enumerate(zip(GROUPS, rows)):
+        y = top + i * step
+        d.text((MARGIN, y + 23), group, font=_font(38), fill=INK, anchor="lm")
+        for slot in range(48):
+            x = left + slot * cell
+            d.rectangle((x, y, x + cell - (1 if slot % 2 == 0 else 3), y + 46), fill=OFF if row[slot] == "1" else ON)
+    y = bottom + 30
+    legend = _font(32, False)
+    for x, color, label in ((MARGIN, ON, "світло є"), (290, OFF, "світла немає")):
+        d.rectangle((x, y + 8, x + 36, y + 44), fill=color)
+        d.text((x + 50, y + 26), label, font=legend, fill=INK, anchor="lm")
+    d.text((right, y + 26), "@Hikisan", font=legend, fill=MUTED, anchor="rm")
+    return _png(img)
+
+
+def _png(img: Image.Image) -> bytes:
     out = BytesIO()
-    img.crop((0, 0, WIDTH, y + 100)).save(out, "PNG", optimize=True)
+    img.save(out, "PNG", optimize=True)
     return out.getvalue()

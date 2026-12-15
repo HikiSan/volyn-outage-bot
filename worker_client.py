@@ -101,6 +101,10 @@ class Cloudflare:
         """Передати розпізнаний графік (для «Мій графік») і які щоденні розсилки вже зроблено."""
         self._request("POST", "/api/sync", {"options": options, "digest": digest or {}})
 
+    def rivne_page(self) -> str:
+        """Сторінка Рівнеобленерго через Cloudflare — якщо з GitHub сайт не відкрився."""
+        return str(self._request("GET", "/api/rivne").get("html", ""))
+
     def upload_card(self, day: str, queue: str, row: str, png: bytes) -> None:
         """Картинка черги на день — Cloudflare надсилає її, коли людина обирає чергу."""
         try:

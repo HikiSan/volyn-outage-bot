@@ -5,6 +5,7 @@
  *  - Підписники зберігаються у Workers KV: ключ "sub:<chat_id>", у metadata —
  *    до 4 адрес: { p: [["1.1", "🏠 Дім"], ["4.2", "💼 Робота"]] }.
  *    Старий запис { q: "1.1" } читається як одна адреса «🏠 Дім».
+ *    Черги Рівного мають префікс "r": "r1.1"; без префікса — Волинь.
  *  - Щохвилини (Cron Trigger) дивимося, чи змінився графік на сайті, і якщо так —
  *    запускаємо GitHub Actions, який розбирає картинку й розсилає зміни.
  *  - О 06:00 і 21:00 за Києвом запускаємо його ж для щоденного графіка.
@@ -26,7 +27,20 @@ const SCHEDULE_API = `${SITE_API}/api/options?option_key=`;
 const TODAY = "pw_gpv_image_today";
 const TOMORROW = "pw_gpv_image_tomorrow";
 
-const QUEUES = [1, 2, 3, 4, 5, 6].flatMap((n) => [`${n}.1`, `${n}.2`]);
+const RIVNE_PAGE = "https://www.roe.vsei.ua/disconnections";
+const RIVNE_EVERY = 3; // хв: сторінка Рівного велика, тож дивимося її рідше, ніж Волинь
+const VERSION = "Волинь і Рівне, нагадування за 15 хв";
+
+const NUMBERS = [1, 2, 3, 4, 5, 6].flatMap((n) => [`${n}.1`, `${n}.2`]);
+// Області: код для кнопок → назва, префікс черги, підказка, де дізнатися чергу
+const REGIONS = {
+  v: { name: "Волинська", prefix: "", find: "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції." },
+  r: { name: "Рівненська", prefix: "r", find: `Свою чергу можна дізнатися у списках на сайті Рівнеобленерго: ${RIVNE_PAGE}` },
+};
+const QUEUES = Object.values(REGIONS).flatMap(({ prefix }) => NUMBERS.map((n) => prefix + n));
+const regionOf = (queue) => (queue.startsWith("r") ? "r" : "v");
+const bare = (queue) => queue.replace(/^r/, "");
+const titleOf = (queue) => `${bare(queue)} (${REGIONS[regionOf(queue)].name})`;
 const MAX_PLACES = 4;
 const NAME_LIMIT = 24;
 const PRESETS = ["🏠 Дім", "💼 Робота", "👪 Батьки"];
@@ -41,21 +55,27 @@ const isCat = (name) => ["мусікус", "мусикус"].includes(name.toLow
 
 const COMMANDS = new Set(["/start", "/add", "/adresy", "/cherga", "/queue", "/stop", "/now", "/status", "/help", "/info", "/all"]);
 const PAGE_URL = "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/hrafik-vidkliuchen/pagephp.php";
-const FIND_QUEUE = "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції.";
-// Сайт, примітка й контакт — лише тут, щоб не захаращувати сповіщення. Той самий текст — у check.py
+// Сайт, примітка й контакт — лише тут, щоб не захаращувати сповіщення. Лише в цьому файлі
 const INFO_TEXT =
   "ℹ️ Про бота\n\n" +
-  "Надсилаю графік погодинних відключень світла Волиньобленерго для ваших адрес: " +
+  "Надсилаю графік погодинних відключень світла для ваших адрес у Волинській і Рівненській областях: " +
   "щодня о 06:00 (на сьогодні) і о 21:00 (на завтра), а зміни — одразу. " +
   "За 15 хвилин до вимкнення й увімкнення світла за графіком — нагадаю.\n\n" +
-  `🌐 Графік на сайті: ${PAGE_URL}\n\n` +
-  `🔎 ${FIND_QUEUE}\n\n` +
+  `🌐 Графіки на сайтах:\nВолиньобленерго: ${PAGE_URL}\nРівнеобленерго: ${RIVNE_PAGE}\n\n` +
+  "🔎 Свою чергу можна дізнатися за адресою на сайті обленерго або з квитанції.\n\n" +
   "Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan";
-const KEYBOARD = {
-  inline_keyboard: [1, 2, 3, 4, 5, 6].map((n) =>
-    [`${n}.1`, `${n}.2`].map((q) => ({ text: `Черга ${q}`, callback_data: `q:${q}` }))
-  ),
-};
+// Спершу область, потім черга
+const regionKeyboard = (kind) => ({
+  inline_keyboard: [Object.entries(REGIONS).map(([code, { name }]) => ({ text: name, callback_data: `${kind}:${code}` }))],
+});
+const KEYBOARD = regionKeyboard("o");
+const queueKeyboard = (code) => ({
+  inline_keyboard: [
+    ...[1, 2, 3, 4, 5, 6].map((n) =>
+      [`${n}.1`, `${n}.2`].map((q) => ({ text: `Черга ${q}`, callback_data: `q:${REGIONS[code].prefix}${q}` }))),
+    [{ text: "⬅️ Інша область", callback_data: "o:" }],
+  ],
+});
 
 // Кнопки замість команд: [напис, дія]. Ті самі написи — у bot_commands.py
 const NOW = ["📊 Мій графік", "now"];
@@ -128,7 +148,7 @@ export default {
 function statusPage(env) {
   const row = (name) => `${env[name] ? "OK " : "НЕМАЄ"}  ${name}`;
   const names = ["BOT_KV", "TELEGRAM_BOT_TOKEN", "WORKER_KEY", "GITHUB_TOKEN"];
-  return new Response("Бот графіка відключень\n\n" + names.map(row).join("\n") + "\n", {
+  return new Response("Бот графіка відключень\n\n" + names.map(row).join("\n") + `\n\nВерсія: ${VERSION}\n`, {
     headers: { "Content-Type": "text/plain; charset=utf-8" },
   });
 }
@@ -142,16 +162,24 @@ async function api(path, request, env) {
     const subs = Object.fromEntries(Object.entries(places).map(([id, list]) => [id, list[0][0]]));
     return Response.json({ subs, places });
   }
+  if (path === "/api/rivne" && request.method === "GET") {
+    // Запасний шлях для GitHub, якщо звідти сайт Рівного не відкриється
+    try {
+      return Response.json({ html: await rivnePage() });
+    } catch (err) {
+      return new Response("rivne unavailable", { status: 502 });
+    }
+  }
   if (request.method !== "POST") return new Response("not found", { status: 404 });
 
   if (path === "/api/card") {
-    // Картинка черги на день; сама зникне через 3 доби
+    // Картинка черги на день ("r" — усі черги Рівного разом); сама зникне через 3 доби
     const params = new URL(request.url).searchParams;
     const day = params.get("day") || "";
     const queue = params.get("q") || "";
     const row = params.get("row") || "";
     const png = await request.arrayBuffer();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !QUEUES.includes(queue) || !/^[0-9]{48}$/.test(row)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !(queue === "r" ? /^[01]{576}$/.test(row) : QUEUES.includes(queue) && /^[01]{48}$/.test(row))
         || png.byteLength < 8 || png.byteLength > 5_000_000) {
       return new Response("bad card", { status: 400 });
     }
@@ -215,7 +243,8 @@ async function listSubs(env) {
 }
 
 function labelOf([queue, name]) {
-  return name ? `${name} — черга ${queue}` : `Черга ${queue}`;
+  const where = `${REGIONS[regionOf(queue)].name}, черга ${bare(queue)}`;
+  return name ? `${name} — ${where}` : where;
 }
 
 // Адреси з однаковою чергою показуємо разом: Map("1.1" → ["🏠 Дім", "👪 Батьки"])
@@ -228,10 +257,7 @@ function byQueue(places) {
   return groups;
 }
 
-function headerOf(queue, names) {
-  const named = names.filter(Boolean);
-  return named.length ? `${named.join(", ")} — черга ${queue}` : `Черга ${queue}`;
-}
+const headerOf = (queue, names) => labelOf([queue, names.filter(Boolean).join(", ")]);
 
 // Своя назва: одним рядком, до 24 символів; без емодзі на початку додаємо 📍
 function cleanName(text) {
@@ -290,9 +316,9 @@ function ask(env, chatId, text) {
 }
 
 const addPrompt = (queue) =>
-  `✏️ Як назвати адресу з чергою ${queue}? Напишіть назву у відповідь на це повідомлення, наприклад: Квартира.`;
+  `✏️ Як назвати адресу з чергою ${titleOf(queue)}? Напишіть назву у відповідь на це повідомлення, наприклад: Квартира.`;
 const renamePrompt = (index, [queue, name]) =>
-  `✏️ Нова назва для адреси №${index + 1} (черга ${queue}), зараз «${name || "без назви"}». ` +
+  `✏️ Нова назва для адреси №${index + 1} (${REGIONS[regionOf(queue)].name}, черга ${bare(queue)}), зараз «${name || "без назви"}». ` +
   "Напишіть її у відповідь на це повідомлення.";
 
 function nameKeyboard(queue) {
@@ -313,7 +339,7 @@ function placesView(places) {
       "\n\n✏️ — перейменувати, 🗑 — прибрати."
     : "У вас поки немає адрес.";
   const rows = places.map(([queue, name], i) => [
-    { text: `✏️ ${name || `Черга ${queue}`}`, callback_data: `r:${i}:${queue}` },
+    { text: `✏️ ${name || `Черга ${titleOf(queue)}`}`, callback_data: `r:${i}:${queue}` },
     { text: "🗑", callback_data: `d:${i}:${queue}` },
   ]);
   if (places.length < MAX_PLACES) rows.push([{ text: ADD[0], callback_data: "x:add" }]);
@@ -340,7 +366,7 @@ async function askQueue(env, chatId, places) {
     return send(env, chatId, `Можна мати до ${MAX_PLACES} адрес. Приберіть одну, щоб додати нову.\n\n${view.text}`,
       view.keyboard);
   }
-  return send(env, chatId, places.length ? "Оберіть чергу нової адреси:" : "Оберіть свою чергу:", KEYBOARD);
+  return send(env, chatId, places.length ? "Оберіть область нової адреси:" : "Оберіть свою область:", KEYBOARD);
 }
 
 // Додати адресу й показати її графік
@@ -395,7 +421,18 @@ async function onButton(query, env) {
     await env.BOT_KV.delete(`sub:${chatId}`);
     await answer("Вас відписано");
     await edit("Вас відписано від усіх адрес.");
-    return send(env, chatId, "Щоб повернутися, оберіть чергу:", KEYBOARD);
+    return send(env, chatId, "Щоб повернутися, оберіть область:", KEYBOARD);
+  }
+  if (kind === "o") {
+    // Область обрано — показуємо її черги ("o:" — назад до областей)
+    await answer();
+    if (!REGIONS[first]) return edit("Оберіть область:", KEYBOARD);
+    return edit(`${REGIONS[first].name} область. Оберіть чергу.\n\n${REGIONS[first].find}`, queueKeyboard(first));
+  }
+  if (kind === "l" && REGIONS[first]) {
+    await answer();
+    await edit(`Загальний графік: ${REGIONS[first].name} область`);
+    return sendGeneral(env, chatId, first, (await getPlaces(env, chatId)).length ? menuFor(chatId) : KEYBOARD);
   }
   if ((kind === "q" || kind === "n") && QUEUES.includes(first)) {
     const places = await getPlaces(env, chatId);
@@ -408,12 +445,12 @@ async function onButton(query, env) {
   if (kind === "q" && QUEUES.includes(first)) {
     // Черга обрана — питаємо назву
     await answer();
-    return edit(`Черга ${first}. Як назвати цю адресу?`, nameKeyboard(first));
+    return edit(`${labelOf([first, ""])}. Як назвати цю адресу?`, nameKeyboard(first));
   }
   if (kind === "n" && QUEUES.includes(first)) {
     if (second === "c") {
       await answer();
-      await edit(`Черга ${first}: напишіть назву у відповідь на наступне повідомлення.`);
+      await edit(`${labelOf([first, ""])}: напишіть назву у відповідь на наступне повідомлення.`);
       return ask(env, chatId, addPrompt(first));
     }
     const name = second === "-" ? "" : PRESETS[Number(second)];
@@ -445,25 +482,29 @@ async function onButton(query, env) {
 // Відповідь на питання про назву. true — повідомлення оброблено.
 async function onNameReply(env, chat, typed, question) {
   if (typed.startsWith("/") || BUTTON_COMMANDS.has(typed)) return false;
-  const adding = question.match(/адресу з чергою (\d\.\d)\?/);
-  const renaming = question.match(/адреси №(\d) \(черга (\d\.\d)\)/);
+  // Без назви області — питання, надіслані до появи Рівного
+  const adding = question.match(/адресу з чергою (\d\.\d)(?: \((\S+)\))?\?/);
+  const renaming = question.match(/адреси №(\d) \((?:(\S+), )?черга (\d\.\d)\)/);
   if (!adding && !renaming) return false;
+  const queue = adding
+    ? (adding[2] === REGIONS.r.name ? "r" : "") + adding[1]
+    : (renaming[2] === REGIONS.r.name ? "r" : "") + renaming[3];
   const name = cleanName(typed);
   if (!name) {
     await send(env, chat.id, "Назва порожня. Спробуйте ще раз.", menuFor(chat.id));
     return true;
   }
   if (adding) {
-    await addPlace(env, chat.id, adding[1], name);
+    await addPlace(env, chat.id, queue, name);
     return true;
   }
   const places = await getPlaces(env, chat.id);
   const index = Number(renaming[1]) - 1;
-  if (places[index]?.[0] !== renaming[2]) {
+  if (places[index]?.[0] !== queue) {
     await send(env, chat.id, "Список адрес змінився. Відкрийте «⚙️ Мої адреси» ще раз.", menuFor(chat.id));
     return true;
   }
-  places[index] = [renaming[2], name];
+  places[index] = [queue, name];
   await savePlaces(env, chat.id, places);
   const done = `✅ Тепер це «${labelOf(places[index])}».`;
   if (isCat(name)) {
@@ -505,7 +546,12 @@ async function onMessage(message, env) {
   }
 
   const places = await getPlaces(env, chat.id);
-  if (command === "/all") return sendGeneral(env, chat.id, places.length ? menuFor(chat.id) : KEYBOARD);
+  if (command === "/all") {
+    const regions = [...new Set(places.map(([queue]) => regionOf(queue)))];
+    return regions.length === 1
+      ? sendGeneral(env, chat.id, regions[0], menuFor(chat.id))
+      : send(env, chat.id, "Для якої області показати загальний графік?", regionKeyboard("l"));
+  }
   if (command === "/info" || command === "/help") return send(env, chat.id, INFO_TEXT, LIGHT_BUTTON);
   if (command === "/start") {
     if (places.length) {
@@ -514,30 +560,30 @@ async function onMessage(message, env) {
         menuFor(chat.id));
     }
     return send(env, chat.id,
-      "Привіт! Я повідомляю про графік відключень світла на Волині " +
+      "Привіт! Я повідомляю про графік відключень світла у Волинській і Рівненській областях " +
       "і зміни в ньому — лише для ваших черг. Можна додати до 4 адрес: дім, роботу, батьків.\n\n" +
-      "Оберіть чергу першої адреси. " + FIND_QUEUE, KEYBOARD);
+      "Оберіть область першої адреси:", KEYBOARD);
   }
   if (command === "/add") return askQueue(env, chat.id, places);
   if (command === "/adresy" || command === "/cherga" || command === "/queue") {
-    if (!places.length) return send(env, chat.id, "Оберіть свою чергу:", KEYBOARD);
+    if (!places.length) return send(env, chat.id, "Оберіть свою область:", KEYBOARD);
     const view = placesView(places);
     return send(env, chat.id, view.text, view.keyboard);
   }
   if (command === "/stop") {
     if (places.length) await env.BOT_KV.delete(`sub:${chat.id}`);
     return send(env, chat.id, places.length
-      ? "Вас відписано від усіх адрес. Щоб повернутися, оберіть чергу:"
-      : "Ви й так не підписані. Щоб підписатися, оберіть чергу:", KEYBOARD);
+      ? "Вас відписано від усіх адрес. Щоб повернутися, оберіть область:"
+      : "Ви й так не підписані. Щоб підписатися, оберіть область:", KEYBOARD);
   }
   if (command === "/now" || command === "/status") {
     return places.length
       ? sendSchedule(env, chat.id, places, "📊 Ваш графік", menuFor(chat.id))
-      : send(env, chat.id, "Ви ще не обрали чергу:", KEYBOARD);
+      : send(env, chat.id, "Ви ще не обрали чергу. Оберіть область:", KEYBOARD);
   }
   return places.length
     ? send(env, chat.id, "Скористайтеся кнопками нижче 👇", menuFor(chat.id))
-    : send(env, chat.id, `Оберіть свою чергу. ${FIND_QUEUE}`, KEYBOARD);
+    : send(env, chat.id, "Оберіть свою область:", KEYBOARD);
 }
 
 // ---------- графік ----------
@@ -555,14 +601,20 @@ function offRanges(row) {
   return ranges;
 }
 
+// Рядки черги: [день, 48 півгодин або undefined, що писати без графіка]
+function rowsOf(options, queue) {
+  const [today, tomorrow] = regionOf(queue) === "r"
+    ? [0, 1].map((offset) => options.rivne?.days?.[kyivDate(offset)])
+    : [TODAY, TOMORROW].map((key) => options[key]?.grid);
+  return [["Сьогодні", today?.[queue], "немає даних"], ["Завтра", tomorrow?.[queue], "графіка ще немає (очікується)"]];
+}
+
 function scheduleLines(options, queue) {
-  return [[TODAY, "Сьогодні", "немає даних"], [TOMORROW, "Завтра", "графіка ще немає"]]
-    .map(([key, name, empty]) => {
-      const row = options[key]?.grid?.[queue];
-      if (!row) return `${name}: ${empty}`;
-      const hours = offRanges(row);
-      return `${name}: ` + (hours.length ? `без світла ${hours.join(", ")}` : "відключень немає ✅");
-    });
+  return rowsOf(options, queue).map(([name, row, empty]) => {
+    if (!row) return `${name}: ${empty}`;
+    const hours = offRanges(row);
+    return `${name}: ` + (hours.length ? `без світла ${hours.join(", ")}` : "відключень немає ✅");
+  });
 }
 
 // Дата за Києвом: "2026-12-15"; offset — скільки днів додати
@@ -575,7 +627,7 @@ function kyivDate(offset = 0) {
 // Картинки черги на сьогодні й завтра. Беремо лише ті, що збігаються з чинним
 // графіком: якщо новий графік ще не розібрали, застарілої картинки не показуємо.
 async function queueCards(env, queue, options) {
-  const rows = new Set([TODAY, TOMORROW].map((key) => options[key]?.grid?.[queue]).filter(Boolean));
+  const rows = new Set(rowsOf(options, queue).map(([, row]) => row).filter(Boolean));
   const cards = [];
   for (const [offset, when] of [[0, "сьогодні"], [1, "завтра"]]) {
     const { value, metadata } = await env.BOT_KV.getWithMetadata(`card:${kyivDate(offset)}:${queue}`, "arrayBuffer");
@@ -595,7 +647,7 @@ async function sendSchedule(env, chatId, places, intro, keyboard) {
   let cards = [];
   try {
     for (const [queue, names] of groups) {
-      const short = names.filter(Boolean).join(", ") || `Черга ${queue}`;
+      const short = names.filter(Boolean).join(", ") || `Черга ${titleOf(queue)}`;
       if (names.every((name) => name && isCat(name))) {
         cards.push({ url: CAT_URL, caption: `${short} · мур 🐱` });
         continue;
@@ -624,19 +676,48 @@ async function sendSchedule(env, chatId, places, intro, keyboard) {
   return send(env, chatId, text, keyboard);
 }
 
+const allHours = (grid, prefix) => NUMBERS.map((n) => {
+  const hours = offRanges(grid[prefix + n] || "");
+  return `• ${n}: ${hours.length ? hours.join(", ") : "без відключень"}`;
+});
+
+// Загальний графік Рівного: на сайті таблиця, тож картинку малює GitHub
+async function sendGeneralRivne(env, chatId, options, keyboard) {
+  const days = [];
+  for (const [offset, title] of [[0, "☀️ Рівненська область, графік на сьогодні"], [1, "🌙 Рівненська область, графік на завтра"]]) {
+    const grid = options.rivne?.days?.[kyivDate(offset)];
+    if (!grid) continue;
+    const { value, metadata } = await env.BOT_KV.getWithMetadata(`card:${kyivDate(offset)}:r`, "arrayBuffer");
+    const fresh = value && metadata?.row === NUMBERS.map((n) => grid[`r${n}`]).join("");
+    days.push({ title, text: `${title}:\n${allHours(grid, "r").join("\n")}`, png: fresh ? value : null });
+  }
+  if (!days.length) return send(env, chatId, "Графіка Рівненської області поки немає.", keyboard);
+  const text = days.map((day) => day.text).join("\n\n");
+  const pictures = days.filter((day) => day.png);
+  if (days.length === 1 && pictures.length === 1 && text.length <= 1000) {
+    const sent = await tgForm(env, "sendPhoto", { chat_id: String(chatId), caption: text, reply_markup: keyboard },
+      { photo: pictures[0].png });
+    if (sent.ok) return sent;
+  } else if (pictures.length === 1) {
+    await tgForm(env, "sendPhoto", { chat_id: String(chatId), caption: pictures[0].title }, { photo: pictures[0].png });
+  } else if (pictures.length > 1) {
+    await tgForm(env, "sendMediaGroup", {
+      chat_id: String(chatId),
+      media: pictures.map((day, i) => ({ type: "photo", media: `attach://day${i}`, caption: day.title })),
+    }, Object.fromEntries(pictures.map((day, i) => [`day${i}`, day.png])));
+  }
+  return send(env, chatId, text, keyboard);
+}
+
 // Загальний графік: офіційна картинка з сайту (сьогодні й завтра) і години всіх черг текстом
-async function sendGeneral(env, chatId, keyboard) {
+async function sendGeneral(env, chatId, region, keyboard) {
   const options = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
-  const days = [[TODAY, "☀️ Графік на сьогодні"], [TOMORROW, "🌙 Графік на завтра"]]
+  if (region === "r") return sendGeneralRivne(env, chatId, options, keyboard);
+  const days = [[TODAY, "☀️ Волинська область, графік на сьогодні"], [TOMORROW, "🌙 Волинська область, графік на завтра"]]
     .filter(([key]) => options[key]?.value)
     .map(([key, title]) => {
       const grid = options[key].grid;
-      const lines = grid
-        ? QUEUES.map((q) => {
-            const hours = offRanges(grid[q] || "");
-            return `• ${q}: ${hours.length ? hours.join(", ") : "без відключень"}`;
-          })
-        : ["Години дивіться на картинці."];
+      const lines = grid ? allHours(grid, "") : ["Години дивіться на картинці."];
       const value = options[key].value;
       return { title, text: `${title}:\n${lines.join("\n")}`,
                photo: /^https?:\/\//.test(value) ? value : SITE_API + value };
@@ -700,11 +781,11 @@ function reminderText(queue, slot, before, row, after, minutes) {
   const days = row + (after || "");
   if (row[slot] === "1") {
     const end = days.indexOf("0", slot);
-    return `⚠️ Через ${minutes} хв за графіком вимкнуть світло, черга ${queue}\n` +
+    return `⚠️ Через ${minutes} хв за графіком вимкнуть світло, черга ${titleOf(queue)}\n` +
       `Без світла: ${slotTime(slot)}–${slotTime(end < 0 ? days.length % 96 || 48 : end)}`;
   }
   const next = days.indexOf("1", slot);
-  return `💡 Через ${minutes} хв за графіком увімкнуть світло, черга ${queue}\n` +
+  return `💡 Через ${minutes} хв за графіком увімкнуть світло, черга ${titleOf(queue)}\n` +
     `Увімкнення о ${slotTime(slot)}` +
     (next < 0 ? "" : `, наступне відключення ${next < 48 ? "" : "завтра "}о ${slotTime(next % 48)}`);
 }
@@ -717,10 +798,14 @@ async function remind(event, env) {
   const { day, slot } = kyivMoment(event.scheduledTime + minutes * 60000);
 
   const options = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
-  const [before, grid, after] = [-1, 0, 1].map((shift) => gridFor(options, addDays(day, shift), event.scheduledTime));
+  // Графіки обох областей разом: номери черг не збігаються завдяки префіксу
+  const [before, grid, after] = [-1, 0, 1].map((shift) => {
+    const date = addDays(day, shift);
+    return { ...gridFor(options, date, event.scheduledTime), ...options.rivne?.days?.[date] };
+  });
   const texts = new Map();
   for (const queue of QUEUES) {
-    const text = reminderText(queue, slot, before?.[queue], grid?.[queue], after?.[queue], minutes);
+    const text = reminderText(queue, slot, before[queue], grid[queue], after[queue], minutes);
     if (text) texts.set(queue, text);
   }
   if (!texts.size) return;
@@ -756,6 +841,43 @@ async function digestDue(event, env) {
   return done[name] !== `${parts.year}-${parts.month}-${parts.day}`;
 }
 
+// Сторінка Рівнеобленерго; якщо на ній немає таблиці графіка — помилка
+async function rivnePage() {
+  const response = await fetch(RIVNE_PAGE, { headers: { "User-Agent": "Mozilla/5.0 (volyn-outage-bot)" } });
+  if (!response.ok) throw new Error(`Rivne page ${response.status}`);
+  const html = await response.text();
+  rivneTable(html);
+  return html;
+}
+
+function rivneTable(html) {
+  const anchor = html.indexOf("Підчерга");
+  const start = html.lastIndexOf("<table", Math.max(anchor, 0));
+  const end = html.indexOf("</table>", Math.max(anchor, 0));
+  if (anchor < 0 || start < 0 || end < 0) throw new Error("Rivne page has no schedule");
+  return html.slice(start, end);
+}
+
+// Відбиток таблиці. Так само рахує rivne.py (fingerprint) — міняти разом
+async function rivneMark(html) {
+  const text = rivneTable(html).replace(/<[^>]*>/g, " ").replace(/[ \t\r\n]+/g, " ").replace(/^ +| +$/g, "");
+  return (await sha256(text)).slice(0, 16);
+}
+
+// Чи змінилася таблиця Рівного. Поки GitHub жодного разу її не прочитав, не турбуємо його
+async function rivneChanged(event, env) {
+  const minute = new Date(event.scheduledTime).getUTCMinutes();
+  if (minute % RIVNE_EVERY) return false;
+  const known = JSON.parse((await env.BOT_KV.get("schedule")) || "{}").rivne;
+  if (!known?.mark) return false;
+  try {
+    return (await rivneMark(await rivnePage())) !== known.mark;
+  } catch (err) {
+    console.error("Rivne check failed:", err && err.message);
+    return minute % 15 === 0; // раз на 15 хв доручаємо перевірку GitHub
+  }
+}
+
 async function checkSchedule(event, env) {
   let needRun;
   try {
@@ -774,7 +896,7 @@ async function checkSchedule(event, env) {
     console.error("schedule check failed:", err && err.message);
     needRun = new Date(event.scheduledTime).getUTCMinutes() % 15 === 0;
   }
-  if (!needRun && !(await digestDue(event, env))) return;
+  if (!needRun && !(await rivneChanged(event, env)) && !(await digestDue(event, env))) return;
   if (Date.now() - lastDispatch < DISPATCH_GAP) return;
 
   const response = await fetch(
@@ -794,7 +916,9 @@ async function checkSchedule(event, env) {
   console.log("GitHub Actions started");
 }
 
-async function webhookSecret(key) {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`telegram:${key}`));
+async function sha256(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+const webhookSecret = (key) => sha256(`telegram:${key}`);
