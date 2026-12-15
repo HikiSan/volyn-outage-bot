@@ -70,9 +70,9 @@ class WorkerSubscribers(Subscribers):
         self._removed = []
         return True
 
-    def sync(self, options: dict) -> None:
-        """Передати розпізнаний графік — його показують /now і вибір черги."""
-        self._request("POST", "/api/sync", {"options": options})
+    def sync(self, options: dict, digest: dict | None = None) -> None:
+        """Передати розпізнаний графік (для /now) і які щоденні розсилки вже зроблено."""
+        self._request("POST", "/api/sync", {"options": options, "digest": digest or {}})
 
     def import_from(self, old: Subscribers) -> int:
         """Одноразово перенести підписників із subscribers.enc."""

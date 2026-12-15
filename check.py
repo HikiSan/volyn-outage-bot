@@ -19,7 +19,7 @@ import json
 import os
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import requests
@@ -52,6 +52,12 @@ TRACKED = {
 
 STATE_FILE = Path(__file__).with_name("state.json")
 SEND_IMAGE = os.getenv("SEND_IMAGE", "1").strip() not in ("0", "false", "False", "no")
+# Щоденна розсилка за київським часом: (назва, з якої години, до якої, який графік).
+# Запас у 2 години — якщо запуск запізнився; двічі за день те саме не надсилається.
+DIGESTS = (
+    ("morning", 6, 8, TODAY),
+    ("evening", 21, 23, TOMORROW),
+)
 NO_CHANGES = "Клітинки графіка не змінилися"
 FOOTER = "ℹ️ Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan"
 
@@ -256,6 +262,68 @@ def queue_schedule_text(options: dict, queue: str) -> str:
     return "\n".join(lines)
 
 
+def now_kyiv() -> datetime:
+    return datetime.now(KYIV_TZ)
+
+
+def due_digest(state: dict, now: datetime) -> tuple[str, str] | None:
+    """Яку щоденну розсилку час надіслати: (назва, ключ графіка) або None."""
+    for name, start, end, key in DIGESTS:
+        if start <= now.hour < end and state.get("digest", {}).get(name) != now.date().isoformat():
+            return name, key
+    return None
+
+
+def digest_source(options: dict, key: str, today: date) -> dict | None:
+    """Розпізнаний графік саме на потрібний день; застарілий не повертаємо."""
+    def published(option_key: str, day: date) -> dict | None:
+        item = options.get(option_key)
+        fresh = item and item.get("grid") and kyiv_day(item.get("date", "")) == day
+        return item if fresh else None
+
+    if key == TOMORROW:
+        return published(TOMORROW, today)
+    # Сайт міг ще не оновити «сьогодні» — тоді це вчорашній «завтрашній» графік
+    return published(TODAY, today) or published(TOMORROW, today - timedelta(days=1))
+
+
+def send_digest(token: str, subs: Subscribers, owner_id: str, options: dict,
+                key: str, now: datetime) -> bool:
+    """Щоденний графік: власнику — всі черги, підписникам — лише їхня."""
+    morning = key == TODAY
+    day = now.date() if morning else now.date() + timedelta(days=1)
+    title = f"{'☀️' if morning else '🌙'} {TRACKED[key]}, {day:%d.%m}"
+    current = digest_source(options, key, now.date())
+    missing = f"{title}: ще не опубліковано. Напишу, щойно зʼявиться."
+
+    if owner_id:
+        text = f"{title}: години без світла\n\n{format_schedule(current['grid'])}" if current else missing
+        if not send_owner(token, owner_id, title, current or {}, text, bool(current)):
+            return False
+    sent = 0
+    for queue, chat_ids in (subs.by_queue() if subs.enabled else {}).items():
+        text = missing
+        if current:
+            hours = off_ranges(current["grid"].get(queue, ""))
+            text = f"{title}, черга {queue}:\n" + (
+                "без світла: " + ", ".join(hours) if hours else "відключень немає ✅")
+        for sub_id in chat_ids:
+            if sub_id == owner_id:
+                continue
+            ok, _, code = call(token, "sendMessage", {
+                "chat_id": sub_id,
+                "text": f"{text}\n\n{FOOTER}",
+                "disable_web_page_preview": "true",
+            })
+            if ok:
+                sent += 1
+            elif code == 403:
+                subs.remove(sub_id)
+            time.sleep(0.05)  # ліміти Telegram
+    print(f"Щоденний графік надіслано підписникам: {sent}")
+    return True
+
+
 def send_owner(token: str, chat_id: str, label: str, current: dict, text: str, with_image: bool) -> bool:
     """Повне повідомлення власнику (як і раніше). True, якщо текст доставлено."""
     ok, _, _ = call(token, "sendMessage", {
@@ -402,10 +470,25 @@ def main() -> int:
             # Стан не оновлюємо — наступний запуск спробує надіслати ще раз
             print(f"::warning::{label}: не надіслано, повторимо наступного разу")
 
+    # Щоденний графік о 06:00 і 21:00 — після змін, щоб був найсвіжішим
+    now = now_kyiv()
+    digest = None if dry_run or first_run else due_digest(state, now)
+    if digest:
+        name, key = digest
+        try:
+            if worker.enabled:
+                worker.load()
+            if send_digest(token, subs, chat_id, options, key, now):
+                state.setdefault("digest", {})[name] = now.date().isoformat()
+                sent_any = True
+        except WorkerError as exc:
+            print(f"::error::{exc}")
+            failed = True
+
     # Команди й кнопки — після розсилки, щоб /now показував свіжий графік
     if not dry_run and worker.enabled:
         try:
-            worker.sync(options)
+            worker.sync(options, state.get("digest", {}))
             moved = worker.import_from(local_subs)
             if moved:
                 print(f"Перенесено підписників у Cloudflare: {moved}")

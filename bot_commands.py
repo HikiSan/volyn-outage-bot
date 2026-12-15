@@ -90,7 +90,7 @@ def process_updates(
                 "text": f"✅ Ваша черга: {queue}",
             })
             send(chat_id,
-                 f"Готово! Надсилатиму лише зміни для черги {queue}.\n\n{schedule_text(queue)}\n\n{HELP}")
+                 f"Готово! Надсилатиму графік черги {queue} щодня о 06:00 і 21:00, а зміни — одразу.\n\n{schedule_text(queue)}\n\n{HELP}")
             continue
 
         message = update.get("message") or {}

@@ -5,6 +5,7 @@
  *  - Підписники зберігаються у Workers KV: ключ "sub:<chat_id>", черга в metadata.
  *  - За Cron Trigger дивимося, чи змінився графік на сайті, і якщо так —
  *    запускаємо GitHub Actions, який розбирає картинку й розсилає зміни.
+ *  - О 06:00 і 21:00 за Києвом запускаємо його ж для щоденного графіка.
  *
  * Налаштування в Cloudflare (Settings):
  *   KV binding  BOT_KV
@@ -95,6 +96,8 @@ async function api(path, request, env) {
     const next = JSON.stringify(body.options || {});
     const changed = (await env.BOT_KV.get("schedule")) !== next;
     if (changed) await env.BOT_KV.put("schedule", next);
+    const digest = JSON.stringify(body.digest || {});
+    if ((await env.BOT_KV.get("digest") || "{}") !== digest) await env.BOT_KV.put("digest", digest);
     return Response.json({ ok: true, changed });
   }
   if (path === "/api/import") {
@@ -194,7 +197,7 @@ async function onButton(query, env) {
     text: `✅ Ваша черга: ${queue}`,
   });
   await send(env, chatId,
-    `Готово! Надсилатиму лише зміни для черги ${queue}.\n\n${await scheduleText(env, queue)}\n\n${HELP}`);
+    `Готово! Надсилатиму графік черги ${queue} щодня о 06:00 і 21:00, а зміни — одразу.\n\n${await scheduleText(env, queue)}\n\n${HELP}`);
 }
 
 async function onMessage(message, env) {
@@ -272,6 +275,20 @@ async function scheduleText(env, queue) {
     .join("\n");
 }
 
+// Чи час щоденного графіка. Повторюємо пів години, доки GitHub не підтвердить розсилку.
+async function digestDue(event, env) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Europe/Kiev", hourCycle: "h23",
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+    }).formatToParts(new Date(event.scheduledTime)).map((p) => [p.type, p.value])
+  );
+  const name = { "06": "morning", "21": "evening" }[parts.hour];
+  if (!name || Number(parts.minute) >= 30) return false;
+  const done = JSON.parse((await env.BOT_KV.get("digest")) || "{}");
+  return done[name] !== `${parts.year}-${parts.month}-${parts.day}`;
+}
+
 async function checkSchedule(event, env) {
   let needRun;
   try {
@@ -290,7 +307,7 @@ async function checkSchedule(event, env) {
     console.error("schedule check failed:", err && err.message);
     needRun = new Date(event.scheduledTime).getUTCMinutes() % 15 === 0;
   }
-  if (!needRun) return;
+  if (!needRun && !(await digestDue(event, env))) return;
 
   const response = await fetch(
     `https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW}/dispatches`,
