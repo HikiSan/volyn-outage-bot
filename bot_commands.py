@@ -23,24 +23,31 @@ QUEUE_KEYBOARD = {
     ]
 }
 
-KNOWN_COMMANDS = {"/start", "/cherga", "/queue", "/stop", "/now", "/status", "/help"}
+KNOWN_COMMANDS = {"/start", "/add", "/adresy", "/cherga", "/queue", "/stop", "/now", "/status", "/help", "/info"}
 
 FIND_QUEUE = "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції."
 
 # Кнопки замість команд: (напис, дія). Ті самі написи — у cloudflare/worker.js
-ACTIONS = (("📊 Мій графік", "now"), ("🔄 Змінити чергу", "cherga"), ("🔕 Відписатися", "stop"))
-BUTTON_COMMANDS = {label: f"/{action}" for label, action in ACTIONS}
+# Кілька адрес уміє лише Cloudflare; тут «Додати» й «Мої адреси» просто змінюють чергу.
+ACTIONS = (("📊 Мій графік", "now"), ("➕ Додати адресу", "add"), ("⚙️ Мої адреси", "adresy"),
+           ("ℹ️ Інфо", "info"))
+BUTTON_COMMANDS = {
+    **{label: f"/{action}" for label, action in ACTIONS},
+    "🔄 Змінити чергу": "/cherga",  # кнопки старого меню
+    "🔕 Відписатися": "/stop",
+}
+MENU_CALLBACKS = {f"a:{action}" for action in ("now", "add", "adresy", "info", "cherga", "stop")}
 
 
 def menu_for(chat_id: int | str) -> dict:
     """Кнопки внизу екрана; у групі — під повідомленням, бо звичайного тексту бот там не бачить."""
-    now, change, stop = ACTIONS
+    now, add, places, info = ACTIONS
+    rows = ((now,), (add, places), (info,))
     if str(chat_id).startswith("-"):
         return {"inline_keyboard": [
-            [{"text": label, "callback_data": f"a:{action}"} for label, action in row]
-            for row in ((now,), (change, stop))
+            [{"text": label, "callback_data": f"a:{action}"} for label, action in row] for row in rows
         ]}
-    return {"keyboard": [[now[0]], [change[0], stop[0]]], "resize_keyboard": True, "is_persistent": True}
+    return {"keyboard": [[label for label, _ in row] for row in rows], "resize_keyboard": True, "is_persistent": True}
 
 
 def process_updates(
@@ -48,7 +55,7 @@ def process_updates(
     state: dict,
     subs: Subscribers,
     schedule_text: Callable[[str], str],
-    footer: str,
+    info_text: str,
     bot_username: str | None = None,
 ) -> int:
     """
@@ -74,7 +81,7 @@ def process_updates(
     def send(chat_id, text, keyboard=None):
         call(token, "sendMessage", {
             "chat_id": chat_id,
-            "text": f"{text}\n\n{footer}",
+            "text": text,
             "reply_markup": keyboard,
             "disable_web_page_preview": "true",
         })
@@ -98,12 +105,14 @@ def process_updates(
             if addressee and bot_username and addressee.lower() != bot_username.lower():
                 return
 
-        if command == "/start":
+        if command in ("/info", "/help"):
+            send(chat_id, info_text, menu_for(chat_id) if subs.get(chat_id) else QUEUE_KEYBOARD)
+        elif command == "/start":
             send(chat_id,
                  "Привіт! Я повідомляю про графік відключень світла на Волині "
                  "і зміни в ньому — лише для вашої черги.\n\nОберіть свою чергу. " + FIND_QUEUE + "\n\n" + DELAY_NOTE,
                  QUEUE_KEYBOARD)
-        elif command in ("/cherga", "/queue"):
+        elif command in ("/cherga", "/queue", "/add", "/adresy"):
             send(chat_id, "Оберіть свою чергу:", QUEUE_KEYBOARD)
         elif command == "/stop":
             removed = subs.remove(chat_id)
@@ -129,7 +138,7 @@ def process_updates(
             data = cq.get("data", "")
             msg = cq.get("message") or {}
             chat_id = (msg.get("chat") or {}).get("id")
-            if chat_id is not None and data in {f"a:{action}" for _, action in ACTIONS}:
+            if chat_id is not None and data in MENU_CALLBACKS:
                 # Кнопка меню в групі — те саме, що відповідна команда
                 call(token, "answerCallbackQuery", {"callback_query_id": cq["id"]})
                 handle_message({"chat": msg["chat"], "text": f"/{data[2:]}"})

@@ -57,7 +57,10 @@ class WorkerSubscribers(Subscribers):
         raise WorkerError(f"Cloudflare {path}: {error}")
 
     def load(self) -> None:
-        self.data = dict(self._request("GET", "/api/subscribers")["subs"])
+        answer = self._request("GET", "/api/subscribers")
+        # Новий Cloudflare віддає всі адреси (places), старий — лише чергу (subs)
+        places = answer.get("places")
+        self.data = dict(places) if isinstance(places, dict) else dict(answer["subs"])
 
     def remove(self, chat_id: int | str) -> bool:
         self._removed.append(str(chat_id))

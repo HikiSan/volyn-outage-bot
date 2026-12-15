@@ -8,7 +8,7 @@
 Типи повідомлень:
   * новий графік (напр. «на завтра» вперше опубліковано) — години для всіх черг;
   * зміни в уже опублікованому графіку — лише те, що змінилося;
-  * картинку не вдалося розібрати — повідомлення + зображення.
+  * картинку ще не вдалося розібрати — нічого не пишемо, пробуємо знову за кілька хвилин.
 Після півночі графік «на завтра» стає графіком «на сьогодні» — це не зміна,
 тож новий «сьогоднішній» графік порівнюється зі збереженим «завтрашнім».
 """
@@ -62,11 +62,21 @@ DIGESTS = (
 )
 # Сайт інколи оголошує графік раніше, ніж картинка справді готова.
 RETRY_DELAYS = (5, 10, 15)  # паузи між спробами в межах одного запуску, с
-WARN_AFTER = 3  # після стількох невдалих запусків кажемо, що картинку не розібрати
+# Людям про це не пишемо: просто чекаємо, доки картинку вдасться розібрати
+# (Cloudflare запускає перевірку кожні 3 хв, зазвичай вдається за 5–10 хв).
+WARN_AFTER = 3  # після стількох невдалих запусків старий графік у «Мій графік» не показуємо
 GIVE_UP_AFTER = 40  # і після стількох припиняємо спроби (близько 2 годин)
 NO_CHANGES = "Клітинки графіка не змінилися"
 WEEKDAYS = ("Понеділок", "Вівторок", "Середа", "Четвер", "Пʼятниця", "Субота", "Неділя")
-FOOTER = "ℹ️ Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan"
+# Сайт, примітка й контакт — лише в кнопці «ℹ️ Інфо», щоб не захаращувати сповіщення
+INFO_TEXT = (
+    "ℹ️ Про бота\n\n"
+    "Надсилаю графік погодинних відключень світла Волиньобленерго для ваших адрес: "
+    "щодня о 06:00 (на сьогодні) і о 21:00 (на завтра), а зміни — одразу.\n\n"
+    f"🌐 Графік на сайті: {PAGE_URL}\n\n"
+    "🔎 Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції.\n\n"
+    "Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan"
+)
 
 try:
     from zoneinfo import ZoneInfo
@@ -144,17 +154,34 @@ def kyiv_day(iso_date: str) -> date | None:
         return None
 
 
+def published_at(iso_date: str) -> datetime | None:
+    """Коли графік оновили на сайті, за київським часом."""
+    try:
+        dt = datetime.fromisoformat(iso_date.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+    local = dt.astimezone(KYIV_TZ)
+    if local > now_kyiv() + timedelta(minutes=5):
+        local = dt  # сайт інколи підписує київський час як UTC — «майбутнього» не буває
+    return local
+
+
 def fmt_date(iso_date: str) -> str:
     if not iso_date:
         return "невідомо"
-    try:
-        dt = datetime.fromisoformat(iso_date.replace("Z", "+00:00"))
-        local = dt.astimezone(KYIV_TZ)
-        if local > now_kyiv() + timedelta(minutes=5):
-            local = dt  # сайт інколи підписує київський час як UTC — «майбутнього» не буває
-        return local.strftime("%d.%m.%Y %H:%M")
-    except ValueError:
-        return iso_date
+    local = published_at(iso_date)
+    return local.strftime("%d.%m.%Y %H:%M") if local else iso_date
+
+
+def times_line(iso_date: str) -> str:
+    """Останній рядок сповіщення: коли графік оновили на сайті й коли бот його надіслав."""
+    sent = now_kyiv()
+
+    def short(moment: datetime) -> str:
+        return f"о {moment:%H:%M}" if moment.date() == sent.date() else f"{moment:%d.%m} о {moment:%H:%M}"
+
+    published = published_at(iso_date)
+    return f"🕓 Графік оновлено {short(published) if published else '(невідомо коли)'}, надіслано {short(sent)}"
 
 
 def unchanged(previous: dict | None, current: dict) -> bool:
@@ -203,12 +230,12 @@ def build_message(
     (None, ...) — надсилати нічого не треба (у клітинках нічого не змінилося).
     """
     new_grid = current.get("grid")
-    head = f"🕓 Оновлено: {fmt_date(current.get('date', ''))}"
+    head = times_line(current.get("date", ""))
 
     if not new_grid:
         return (
             f"🔔 {label} оновлено, але розібрати картинку не вдалося — "
-            f"дивіться зображення.\n{head}\n\n🌐 {PAGE_URL}",
+            f"дивіться зображення.\n\n{head}",
             True,
             None,
         )
@@ -231,8 +258,8 @@ def build_message(
         )
         summary = format_schedule(new_grid, changed_groups(old_grid, new_grid))
         return (
-            f"{title}\n{head}\n\n{diff}\n\n"
-            f"📋 Тепер без світла:\n{summary}\n\n🌐 {PAGE_URL}",
+            f"{title}\n\n{diff}\n\n"
+            f"📋 Тепер без світла:\n{summary}\n\n{head}",
             True,
             old_grid,
         )
@@ -241,8 +268,8 @@ def build_message(
         return None, False, None  # той самий файл, порівняти клітинки не вдалося
 
     return (
-        f"🆕 {label}: години без світла\n{head}\n\n"
-        f"{format_schedule(new_grid)}\n\n🌐 {PAGE_URL}",
+        f"🆕 {label}: години без світла\n\n"
+        f"{format_schedule(new_grid)}\n\n{head}",
         True,
         None,
     )
@@ -251,18 +278,17 @@ def build_message(
 def queue_message(label: str, current: dict, old_grid: dict | None, queue: str) -> str | None:
     """Повідомлення для підписника лише про його чергу; None — його черги не стосується."""
     new_grid = current.get("grid")
-    head = f"🕓 Оновлено: {fmt_date(current.get('date', ''))}"
     if not new_grid:
         return (f"🔔 {label} оновлено, але розібрати картинку не вдалося — "
-                f"перевірте свою чергу {queue} на сайті.\n{head}\n\n🌐 {PAGE_URL}")
+                f"перевірте свою чергу {queue} на сайті.")
     hours = off_ranges(new_grid.get(queue, ""))
     now_line = ("без світла: " + ", ".join(hours)) if hours else "відключень немає ✅"
     if old_grid is None:
-        return f"🆕 {label}, черга {queue}:\n{now_line}\n{head}"
+        return f"🆕 {label}, черга {queue}:\n{now_line}"
     if old_grid.get(queue) == new_grid.get(queue):
         return None
     diff = format_diff({queue: old_grid.get(queue, "")}, {queue: new_grid.get(queue, "")})
-    return (f"🔔 {label}: зміни для черги {queue}!\n{head}\n\n{diff}\n\n"
+    return (f"🔔 {label}: зміни для черги {queue}!\n\n{diff}\n\n"
             f"📋 Тепер {now_line}")
 
 
@@ -304,6 +330,50 @@ def digest_source(options: dict, key: str, today: date) -> dict | None:
     return published(TODAY, today) or published(TOMORROW, today - timedelta(days=1))
 
 
+def group_places(places: list[tuple[str, str]]) -> dict[str, list[str]]:
+    """Адреси з однаковою чергою разом: {"1.1": ["🏠 Дім", "👪 Батьки"]}."""
+    groups: dict[str, list[str]] = {}
+    for queue, name in places:
+        groups.setdefault(queue, []).append(name)
+    return groups
+
+
+def names_of(names: list[str]) -> str:
+    return ", ".join(name for name in names if name)
+
+
+def with_names(names: list[str], text: str) -> str:
+    """Назва адреси першим рядком: «🏠 Дім» над повідомленням про чергу."""
+    header = names_of(names)
+    return f"{header}\n{text}" if header else text
+
+
+def send_album(token: str, chat_id: str, items: list[tuple[dict, str]]) -> None:
+    """Кілька картинок одним альбомом; items — (картинка черги, підпис)."""
+    usable = [(card, caption) for card, caption in items if card][:10]
+    if not usable:
+        return
+    media, files = [], {}
+    for i, (card, caption) in enumerate(usable):
+        if card.get("id"):
+            media.append({"type": "photo", "media": card["id"], "caption": caption})
+        else:
+            files[f"c{i}"] = (f"c{i}.png", card["png"], "image/png")
+            media.append({"type": "photo", "media": f"attach://c{i}", "caption": caption})
+    if len(media) == 1:
+        single = files.get("c0")
+        ok, result, _ = call(token, "sendPhoto", {
+            "chat_id": chat_id, "photo": None if single else media[0]["media"], "caption": media[0]["caption"],
+        }, files={"photo": single} if single else None)
+        result = [result] if ok else []
+    else:
+        ok, result, _ = call(token, "sendMediaGroup", {"chat_id": chat_id, "media": media}, files=files or None)
+    for (card, _), message in zip(usable, result if ok and isinstance(result, list) else []):
+        sizes = (message or {}).get("photo")
+        if sizes:
+            card["id"] = sizes[-1]["file_id"]  # далі Telegram бере картинку за file_id
+
+
 def send_digest(token: str, subs: Subscribers, owner_id: str, options: dict,
                 key: str, now: datetime, unreadable: bool = False) -> bool:
     """Щоденний графік: власнику — всі черги, підписникам — лише їхня."""
@@ -311,30 +381,47 @@ def send_digest(token: str, subs: Subscribers, owner_id: str, options: dict,
     day = now.date() if morning else now.date() + timedelta(days=1)
     title = f"{'☀️' if morning else '🌙'} {TRACKED[key]}, {day:%d.%m}"
     current = None if unreadable else digest_source(options, key, now.date())
-    missing = (f"{title}: не вдалося розібрати картинку, дивіться на сайті.\n🌐 {PAGE_URL}" if unreadable
+    missing = (f"{title}: не вдалося розібрати картинку, дивіться на сайті." if unreadable
                else f"{title}: ще не опубліковано. Напишу, щойно зʼявиться.")
 
-    if owner_id:
-        text = f"{title}: години без світла\n\n{format_schedule(current['grid'])}" if current else missing
+    # Власник з адресами отримує те саме, що й усі; без адрес — повний список черг
+    if owner_id and not subs.places(owner_id):
+        text = (f"{title}: години без світла\n\n{format_schedule(current['grid'])}\n\n"
+                f"{times_line(current.get('date', ''))}" if current else missing)
         if not send_owner(token, owner_id, title, current or {}, text, bool(current)):
             return False
-    sent = 0
-    for queue, chat_ids in (subs.by_queue() if subs.enabled else {}).items():
-        text, card = missing, {}
-        if current:
-            card = make_card(key, current, queue, day)
-            hours = off_ranges(current["grid"].get(queue, ""))
-            text = f"{title}, черга {queue}:\n" + (
-                "без світла: " + ", ".join(hours) if hours else "відключень немає ✅")
-        for sub_id in chat_ids:
-            if sub_id == owner_id:
-                continue
-            ok, code = send_queue(token, sub_id, text, card)
-            if ok:
-                sent += 1
-            elif code == 403:
-                subs.remove(sub_id)
-            time.sleep(0.05)  # ліміти Telegram
+    sent, cards = 0, {}
+
+    def queue_line(queue: str) -> str:
+        hours = off_ranges(current["grid"].get(queue, ""))
+        return "без світла: " + ", ".join(hours) if hours else "відключень немає ✅"
+
+    for sub_id, places in (subs.people() if subs.enabled else {}).items():
+        groups = group_places(places)
+        if not current:
+            ok, code = send_queue(token, sub_id, missing, {})
+        else:
+            for queue in groups:
+                if queue not in cards:
+                    cards[queue] = make_card(key, current, queue, day)
+            if len(groups) == 1:
+                (queue, names), = groups.items()
+                text = (with_names(names, f"{title}, черга {queue}:\n{queue_line(queue)}")
+                        + f"\n\n{times_line(current.get('date', ''))}")
+                ok, code = send_queue(token, sub_id, text, cards[queue])
+            else:
+                # Кілька адрес — альбом картинок і під ним текст про кожну
+                send_album(token, sub_id, [(cards[queue], names_of(names) or f"Черга {queue}")
+                                           for queue, names in groups.items()])
+                sections = [f"{names_of(names) + ' — черга' if names_of(names) else 'Черга'} {queue}:\n{queue_line(queue)}"
+                            for queue, names in groups.items()]
+                text = f"{title}\n\n" + "\n\n".join(sections) + f"\n\n{times_line(current.get('date', ''))}"
+                ok, code = send_queue(token, sub_id, text, {})
+        if ok:
+            sent += 1
+        elif code == 403:
+            subs.remove(sub_id)
+        time.sleep(0.05)  # ліміти Telegram
     print(f"Щоденний графік надіслано підписникам: {sent}")
     return True
 
@@ -343,7 +430,7 @@ def send_owner(token: str, chat_id: str, label: str, current: dict, text: str, w
     """Повне повідомлення власнику (як і раніше). True, якщо текст доставлено."""
     ok, _, _ = call(token, "sendMessage", {
         "chat_id": chat_id,
-        "text": f"{text}\n\n{FOOTER}",
+        "text": text,
         "disable_web_page_preview": "true",
     })
     if not ok:
@@ -377,7 +464,6 @@ def make_card(key: str, current: dict, queue: str, day: date | None = None) -> d
 
 def send_queue(token: str, chat_id: str, text: str, card: dict) -> tuple[bool, int | None]:
     """Картинка з підписом; якщо з нею не вийшло — той самий текст без неї."""
-    text = f"{text}\n\n{FOOTER}"
     menu = menu_for(chat_id)
     if card and len(text.encode("utf-16-le")) // 2 <= 1024:  # ліміт підпису Telegram
         # Файл вантажимо один раз на чергу, далі Telegram бере його за file_id
@@ -398,24 +484,26 @@ def send_queue(token: str, chat_id: str, text: str, card: dict) -> tuple[bool, i
     return ok, code
 
 
-def send_subscribers(token: str, subs: Subscribers, owner_id: str, key: str,
+def send_subscribers(token: str, subs: Subscribers, key: str,
                      current: dict, old_grid: dict | None) -> int:
-    """Розіслати підписникам лише їхні черги. Повертає кількість надісланих."""
-    sent = 0
-    for queue, chat_ids in subs.by_queue().items():
-        text = queue_message(TRACKED[key], current, old_grid, queue)
-        if text is None:
-            continue
-        card = make_card(key, current, queue)
-        for sub_id in chat_ids:
-            if sub_id == owner_id:
-                continue  # власник уже отримав повне повідомлення
-            ok, code = send_queue(token, sub_id, f"{text}\n\n🌐 {PAGE_URL}", card)
+    """Розіслати кожному лише його адреси, яких стосується зміна. Повертає кількість надісланих."""
+    sent, texts, cards = 0, {}, {}
+    for sub_id, places in subs.people().items():
+        for queue, names in group_places(places).items():
+            if queue not in texts:
+                texts[queue] = queue_message(TRACKED[key], current, old_grid, queue)
+            if texts[queue] is None:
+                continue  # цієї черги зміна не стосується
+            if queue not in cards:
+                cards[queue] = make_card(key, current, queue)
+            text = f"{with_names(names, texts[queue])}\n\n{times_line(current.get('date', ''))}"
+            ok, code = send_queue(token, sub_id, text, cards[queue])
+            time.sleep(0.05)  # ліміти Telegram
             if ok:
                 sent += 1
             elif code == 403:
                 subs.remove(sub_id)  # людина заблокувала бота
-            time.sleep(0.05)  # ліміти Telegram
+                break
     if sent:
         print(f"Надіслано підписникам: {sent}")
     return sent
@@ -500,6 +588,21 @@ def main() -> int:
     unread = state.setdefault("unread", {})  # графіки, картинку яких поки не розібрали
     fetched_any = False
     sent_any = False
+    owner_cache: dict[str, bool] = {}
+
+    def owner_subscribed() -> bool:
+        """Власник обрав адреси — шлемо йому те саме, що й усім, без повного списку черг."""
+        if "value" not in owner_cache:
+            value = False
+            if chat_id and subs.enabled:
+                try:
+                    if worker.enabled:
+                        worker.load()
+                    value = bool(subs.places(chat_id))
+                except WorkerError as exc:
+                    print(f"::warning::{exc}")
+            owner_cache["value"] = value
+        return owner_cache["value"]
 
     for key, label in TRACKED.items():
         try:
@@ -547,10 +650,8 @@ def main() -> int:
                 options[key] = current
                 unread.pop(key)
                 continue
-            if fails != WARN_AFTER:
-                print(f"{label}: картинка ще не готова, спроба {fails}")
-                continue
-            stamp += "|unread"  # попередження не має замінити власнику сам графік
+            print(f"{label}: картинка ще не готова, спроба {fails}")
+            continue
 
         baseline, rollover = pick_baseline(key, current, options)
         text, with_image, old_grid = build_message(label, current, baseline, rollover)
@@ -566,14 +667,14 @@ def main() -> int:
         else:
             # Спершу власник: якщо Telegram недоступний, нікому не надсилаємо й
             # повторимо наступного разу (без дублів для підписників)
-            delivered = (not chat_id or owner_done.get(key) == stamp
+            delivered = (not chat_id or owner_done.get(key) == stamp or owner_subscribed()
                          or send_owner(token, chat_id, label, current, text, with_image))
             if delivered and subs.enabled:
                 owner_done[key] = stamp  # при повторі власнику вдруге не шлемо
                 try:
                     if worker.enabled:
                         worker.load()
-                    send_subscribers(token, subs, chat_id, key, current, old_grid)
+                    send_subscribers(token, subs, key, current, old_grid)
                 except WorkerError as exc:
                     print(f"::error::{exc}")
                     delivered, failed = False, True
@@ -596,12 +697,16 @@ def main() -> int:
     # Щоденний графік о 06:00 і 21:00 — після змін, щоб був найсвіжішим
     now = now_kyiv()
     digest = None if dry_run or first_run else due_digest(state, now)
+    if digest and digest[1] in hidden:
+        # Новий графік ще не розібрали — щоденну розсилку відкладаємо до наступного запуску
+        print(f"Щоденний графік відкладено: картинку ще не розібрано")
+        digest = None
     if digest:
         name, key = digest
         try:
             if worker.enabled:
                 worker.load()
-            if send_digest(token, subs, chat_id, options, key, now, key in hidden):
+            if send_digest(token, subs, chat_id, options, key, now):
                 state.setdefault("digest", {})[name] = now.date().isoformat()
                 sent_any = True
         except WorkerError as exc:
@@ -622,7 +727,7 @@ def main() -> int:
             failed = True
     elif not dry_run and subs.enabled:
         handled = process_updates(
-            token, state, subs, lambda q: queue_schedule_text(visible, q), FOOTER,
+            token, state, subs, lambda q: queue_schedule_text(visible, q), INFO_TEXT,
             bot_username=bot_username,
         )
         if handled:

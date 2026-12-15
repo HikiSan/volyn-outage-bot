@@ -1,5 +1,6 @@
 """
 Зашифрований список підписників: {chat_id: "3.1"}.
+Список із Cloudflare може мати кілька адрес: {chat_id: [["1.1", "🏠 Дім"], ["4.2", "💼 Робота"]]}.
 
 Репозиторій може бути публічним, тому Telegram id людей не можна зберігати
 відкрито. Файл subscribers.enc шифрується ключем із секрету SUBSCRIBERS_KEY
@@ -15,6 +16,16 @@ from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 
 SUBS_FILE = Path(__file__).with_name("subscribers.enc")
+
+
+def places_of(value) -> list[tuple[str, str]]:
+    """Адреси підписника: [(черга, назва)]; стара форма "3.1" — одна адреса без назви."""
+    if isinstance(value, str):
+        return [(value, "")] if value else []
+    if isinstance(value, (list, tuple)):
+        return [(str(p[0]), str(p[1]) if len(p) > 1 and p[1] else "")
+                for p in value if isinstance(p, (list, tuple)) and p]
+    return []
 
 
 class Subscribers:
@@ -47,12 +58,22 @@ class Subscribers:
         return self.data.pop(str(chat_id), None) is not None
 
     def get(self, chat_id: int | str) -> str | None:
-        return self.data.get(str(chat_id))
+        """Черга першої адреси (для простих команд)."""
+        places = self.places(chat_id)
+        return places[0][0] if places else None
+
+    def places(self, chat_id: int | str) -> list[tuple[str, str]]:
+        return places_of(self.data.get(str(chat_id)))
+
+    def people(self) -> dict[str, list[tuple[str, str]]]:
+        """Усі підписники з їхніми адресами: {chat_id: [(черга, назва)]}."""
+        return {chat_id: places for chat_id, value in self.data.items() if (places := places_of(value))}
 
     def by_queue(self) -> dict[str, list[str]]:
         result: dict[str, list[str]] = {}
-        for chat_id, queue in self.data.items():
-            result.setdefault(queue, []).append(chat_id)
+        for chat_id, places in self.people().items():
+            for queue in dict.fromkeys(queue for queue, _ in places):
+                result.setdefault(queue, []).append(chat_id)
         return result
 
     def save(self) -> bool:
