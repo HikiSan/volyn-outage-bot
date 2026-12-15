@@ -32,7 +32,7 @@ from typing import Callable
 import requests
 
 import rivne
-from card import draw_card, draw_overview
+from card import SIGN, draw_card, draw_overview
 from gpv_parser import changed_groups, format_diff, format_schedule, off_ranges, parse_image
 from tg import call
 from worker_client import Cloudflare, WorkerError
@@ -52,7 +52,7 @@ TRACKED = {
     TOMORROW: "Графік на завтра",
 }
 
-REGIONS = {"": "Волинська", rivne.PREFIX: "Рівненська"}  # префікс черги → область
+REGIONS = {"": "Волинська обл.", rivne.PREFIX: "Рівненська обл."}  # префікс черги → область
 
 STATE_FILE = Path(__file__).with_name("state.json")
 SEND_IMAGE = os.getenv("SEND_IMAGE", "1").strip() not in ("0", "false", "False", "no")
@@ -671,11 +671,11 @@ def upload_cards(cf: Cloudflare, state: dict, options: dict, rivne_state: dict |
             for queue, row in sorted(grid.items()):
                 region = REGIONS[region_of(queue)]
                 title = f"{weekday} · {region}"
-                mark = hashlib.sha256(f"{title}|{row}".encode()).hexdigest()[:12]
+                mark = hashlib.sha256(f"{title}|{row}|{SIGN}".encode()).hexdigest()[:12]  # новий підпис — нові картки
                 name = f"{day_iso}:{queue}"
                 if len(row) not in (48, 576) or done.get(name) == mark:
                     continue
-                png = (draw_overview([row[i:i + 48] for i in range(0, 576, 48)], f"{region} область — усі черги", weekday)
+                png = (draw_overview([row[i:i + 48] for i in range(0, 576, 48)], f"{region} — усі черги", weekday)
                        if queue == rivne.PREFIX else draw_card(bare(queue), row, title))
                 cf.upload_card(day_iso, queue, row, png)
                 done[name] = mark

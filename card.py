@@ -10,6 +10,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from gpv_parser import GROUPS, off_ranges, slot_time
 
+SIGN = "@Lightoff8_bot"  # підпис унизу картки (нік бота)
+
 # Шрифт лежить у репозиторії (fonts/, ліцензія SIL OFL) — нічого не треба встановлювати.
 # Запасні: Arial на Windows або системний Liberation Sans; розміри літер однакові.
 FONT_DIR = Path(__file__).with_name("fonts")
@@ -75,7 +77,7 @@ def draw_card(queue: str, row: str, title: str) -> bytes:
     for x, color, label in ((MARGIN, ON, "світло є"), (290, OFF, "світла немає")):
         d.rectangle((x, y + 8, x + 36, y + 44), fill=color)
         d.text((x + 50, y + 26), label, font=legend, fill=INK, anchor="lm")
-    d.text((right, y + 26), "@Hikisan", font=legend, fill=MUTED, anchor="rm")
+    d.text((right, y + 26), SIGN, font=legend, fill=MUTED, anchor="rm")
 
     return _png(img.crop((0, 0, WIDTH, y + 100)))
 
@@ -105,7 +107,7 @@ def draw_overview(rows: list[str], heading: str, title: str) -> bytes:
     for x, color, label in ((MARGIN, ON, "світло є"), (290, OFF, "світла немає")):
         d.rectangle((x, y + 8, x + 36, y + 44), fill=color)
         d.text((x + 50, y + 26), label, font=legend, fill=INK, anchor="lm")
-    d.text((right, y + 26), "@Hikisan", font=legend, fill=MUTED, anchor="rm")
+    d.text((right, y + 26), SIGN, font=legend, fill=MUTED, anchor="rm")
     return _png(img)
 
 
