@@ -261,9 +261,10 @@ def queue_message(label: str, current: dict, old_grid: dict | None, queue: str) 
         return f"🆕 {label}, черга {queue}:\n{now_line}"
     if old_grid.get(queue) == new_grid.get(queue):
         return None
-    diff = format_diff({queue: old_grid.get(queue, "")}, {queue: new_grid.get(queue, "")})
-    return (f"🔔 {label}: зміни для черги {queue}!\n\n{diff}\n\n"
-            f"📋 Тепер {now_line}")
+    before = off_ranges(old_grid.get(queue, ""))
+    old_line = ("Було без світла: " + ", ".join(before)) if before else "Було: без відключень"
+    return (f"🔔 {label}: зміни для черги {queue}!\n\n{old_line}\n"
+            f"Стало: {', '.join(hours) if hours else 'відключень немає ✅'}")
 
 
 def now_kyiv() -> datetime:
