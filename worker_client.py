@@ -1,8 +1,8 @@
 """
-Зв'язок із Cloudflare Worker (cloudflare/worker.js), який миттєво відповідає людям.
+Зв'язок із Cloudflare Worker (cloudflare/worker.js).
 
-Вмикається секретами WORKER_URL і WORKER_KEY. Тоді підписники зберігаються
-в Cloudflare, а команди Telegram отримує Worker, а не цей скрипт.
+Cloudflare зберігає підписників і їхні адреси, відповідає на кнопки бота
+й показує картинки черг. Вмикається секретами WORKER_URL і WORKER_KEY.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import time
 
 import requests
 
-from subscribers import Subscribers
 from tg import call
 
 ALLOWED_UPDATES = ["message", "callback_query", "my_chat_member"]
@@ -23,16 +22,25 @@ class WorkerError(RuntimeError):
     pass
 
 
-class WorkerSubscribers(Subscribers):
-    """Той самий інтерфейс, що й Subscribers, але список лежить у Cloudflare."""
+def places_of(value) -> list[tuple[str, str]]:
+    """Адреси підписника: [(черга, назва)]; стара форма "3.1" — одна адреса без назви."""
+    if isinstance(value, str):
+        return [(value, "")] if value else []
+    if isinstance(value, (list, tuple)):
+        return [(str(p[0]), str(p[1]) if len(p) > 1 and p[1] else "")
+                for p in value if isinstance(p, (list, tuple)) and p]
+    return []
 
+
+class Cloudflare:
     def __init__(self):
         self.url = os.getenv("WORKER_URL", "").strip().rstrip("/")
         self.key = os.getenv("WORKER_KEY", "").strip()
         if self.url and "://" not in self.url:
             self.url = "https://" + self.url
         self.enabled = bool(self.url and self.key)
-        self.data: dict[str, str] = {}
+        self.data: dict = {}
+        self.loaded = False
         self._removed: list[str] = []
 
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
@@ -56,15 +64,29 @@ class WorkerSubscribers(Subscribers):
                 error = type(exc).__name__
         raise WorkerError(f"Cloudflare {path}: {error}")
 
+    # ---------- підписники ----------
+
     def load(self) -> None:
+        """Завантажити підписників (раз за запуск)."""
+        if self.loaded or not self.enabled:
+            return
         answer = self._request("GET", "/api/subscribers")
         # Новий Cloudflare віддає всі адреси (places), старий — лише чергу (subs)
         places = answer.get("places")
         self.data = dict(places) if isinstance(places, dict) else dict(answer["subs"])
+        self.loaded = True
 
-    def remove(self, chat_id: int | str) -> bool:
-        self._removed.append(str(chat_id))
-        return super().remove(chat_id)
+    def places(self, chat_id: int | str) -> list[tuple[str, str]]:
+        return places_of(self.data.get(str(chat_id)))
+
+    def people(self) -> dict[str, list[tuple[str, str]]]:
+        """Усі підписники з їхніми адресами: {chat_id: [(черга, назва)]}."""
+        return {chat_id: places for chat_id, value in self.data.items() if (places := places_of(value))}
+
+    def remove(self, chat_id: int | str) -> None:
+        """Людина заблокувала бота — приберемо її в Cloudflare наприкінці запуску."""
+        if self.data.pop(str(chat_id), None) is not None:
+            self._removed.append(str(chat_id))
 
     def save(self) -> bool:
         if not self._removed:
@@ -73,8 +95,10 @@ class WorkerSubscribers(Subscribers):
         self._removed = []
         return True
 
+    # ---------- графік і картинки ----------
+
     def sync(self, options: dict, digest: dict | None = None) -> None:
-        """Передати розпізнаний графік (для /now) і які щоденні розсилки вже зроблено."""
+        """Передати розпізнаний графік (для «Мій графік») і які щоденні розсилки вже зроблено."""
         self._request("POST", "/api/sync", {"options": options, "digest": digest or {}})
 
     def upload_card(self, day: str, queue: str, row: str, png: bytes) -> None:
@@ -92,15 +116,6 @@ class WorkerSubscribers(Subscribers):
             hint = " — оновіть worker.js у Cloudflare" if response.status_code == 404 else ""
             raise WorkerError(f"Cloudflare /api/card: HTTP {response.status_code}{hint}")
 
-    def import_from(self, old: Subscribers) -> int:
-        """Одноразово перенести підписників із subscribers.enc."""
-        count = len(old.data)
-        if count:
-            self._request("POST", "/api/import", {"subs": old.data})
-            old.data = {}
-            old.save()
-        return count
-
     def ensure_webhook(self, token: str, state: dict) -> None:
         """Спрямувати повідомлення Telegram у Cloudflare (якщо ще не спрямовані)."""
         target = f"{self.url}/telegram"
@@ -112,9 +127,6 @@ class WorkerSubscribers(Subscribers):
             raise WorkerError("Telegram getWebhookInfo не відповів")
         if info.get("url") == target and state.get("webhook") == mark:
             return
-        if not info.get("url") and state.get("tg_offset"):
-            # Підтверджуємо вже оброблені повідомлення, щоб Telegram не надіслав їх удруге
-            call(token, "getUpdates", {"offset": state["tg_offset"], "limit": 1, "timeout": 0})
         ok, _, _ = call(token, "setWebhook", {
             "url": target, "secret_token": secret, "allowed_updates": ALLOWED_UPDATES,
         })

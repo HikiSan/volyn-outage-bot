@@ -18,19 +18,21 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 import requests
 
-from bot_commands import menu_for, process_updates
 from card import draw_card
 from gpv_parser import changed_groups, format_diff, format_schedule, off_ranges, parse_image
-from subscribers import Subscribers
 from tg import call
-from worker_client import WorkerError, WorkerSubscribers
+from worker_client import Cloudflare, WorkerError
 
 # Щоб емодзі в повідомленнях не ламали консоль на Windows (cp1251)
 try:
@@ -39,11 +41,6 @@ except (AttributeError, OSError):
     pass
 
 API_BASE = "https://api-voe-poweron.inneti.net"
-TELEGRAM_API = "https://api.telegram.org/bot"
-PAGE_URL = (
-    "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/"
-    "hrafik-vidkliuchen/pagephp.php"
-)
 
 TODAY, TOMORROW = "pw_gpv_image_today", "pw_gpv_image_tomorrow"
 # Порядок важливий: «сьогодні» обробляється першим, поки в стані ще є «завтра»
@@ -63,20 +60,17 @@ DIGESTS = (
 # Сайт інколи оголошує графік раніше, ніж картинка справді готова.
 RETRY_DELAYS = (5, 10, 15)  # паузи між спробами в межах одного запуску, с
 # Людям про це не пишемо: просто чекаємо, доки картинку вдасться розібрати
-# (Cloudflare запускає перевірку кожні 3 хв, зазвичай вдається за 5–10 хв).
+# (Cloudflare запускає перевірку щохвилини, зазвичай вдається за 5–10 хв).
 WARN_AFTER = 3  # після стількох невдалих запусків старий графік у «Мій графік» не показуємо
 GIVE_UP_AFTER = 40  # і після стількох припиняємо спроби (близько 2 годин)
 NO_CHANGES = "Клітинки графіка не змінилися"
 WEEKDAYS = ("Понеділок", "Вівторок", "Середа", "Четвер", "Пʼятниця", "Субота", "Неділя")
-# Сайт, примітка й контакт — лише в кнопці «ℹ️ Інфо», щоб не захаращувати сповіщення
-INFO_TEXT = (
-    "ℹ️ Про бота\n\n"
-    "Надсилаю графік погодинних відключень світла Волиньобленерго для ваших адрес: "
-    "щодня о 06:00 (на сьогодні) і о 21:00 (на завтра), а зміни — одразу.\n\n"
-    f"🌐 Графік на сайті: {PAGE_URL}\n\n"
-    "🔎 Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції.\n\n"
-    "Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan"
-)
+WORKERS = 20  # скільки людям надсилаємо одночасно (загальну швидкість стримує tg.RATE)
+# Пасхалка: адреса з назвою «Мусікус» замість картинки графіка отримує котика
+CAT_FILE = Path(__file__).parent / "assets" / "musikus.jpg"
+CAT_NAMES = {"мусікус", "мусикус"}
+CAT_TEXT = "🍽 Саме час його кормити!"
+# Меню, «Інфо» й відповіді на кнопки — у cloudflare/worker.js; тут лише розсилка.
 
 try:
     from zoneinfo import ZoneInfo
@@ -166,13 +160,6 @@ def published_at(iso_date: str) -> datetime | None:
     return local
 
 
-def fmt_date(iso_date: str) -> str:
-    if not iso_date:
-        return "невідомо"
-    local = published_at(iso_date)
-    return local.strftime("%d.%m.%Y %H:%M") if local else iso_date
-
-
 def times_line(iso_date: str) -> str:
     """Останній рядок сповіщення: коли графік оновили на сайті й коли бот його надіслав."""
     sent = now_kyiv()
@@ -224,21 +211,13 @@ def pick_baseline(key: str, current: dict, options: dict) -> tuple[dict | None, 
 
 def build_message(
     label: str, current: dict, baseline: dict | None, rollover: bool
-) -> tuple[str | None, bool, dict | None]:
+) -> tuple[str | None, dict | None]:
     """
-    Повне повідомлення (для власника), чи прикладати зображення, і з чим порівнювали.
+    Повне повідомлення (для власника) і з чим порівнювали.
     (None, ...) — надсилати нічого не треба (у клітинках нічого не змінилося).
     """
-    new_grid = current.get("grid")
+    new_grid = current["grid"]
     head = times_line(current.get("date", ""))
-
-    if not new_grid:
-        return (
-            f"🔔 {label} оновлено, але розібрати картинку не вдалося — "
-            f"дивіться зображення.\n\n{head}",
-            True,
-            None,
-        )
 
     old_grid = None
     if baseline:
@@ -250,7 +229,7 @@ def build_message(
     if old_grid:
         diff = format_diff(old_grid, new_grid)
         if diff.startswith(NO_CHANGES):
-            return None, False, old_grid
+            return None, old_grid
         title = (
             f"🔔 {label} — зміни порівняно з учорашнім графіком на завтра!"
             if rollover
@@ -260,27 +239,22 @@ def build_message(
         return (
             f"{title}\n\n{diff}\n\n"
             f"📋 Тепер без світла:\n{summary}\n\n{head}",
-            True,
             old_grid,
         )
 
     if baseline and baseline.get("value") == current["value"]:
-        return None, False, None  # той самий файл, порівняти клітинки не вдалося
+        return None, None  # той самий файл, порівняти клітинки не вдалося
 
     return (
         f"🆕 {label}: години без світла\n\n"
         f"{format_schedule(new_grid)}\n\n{head}",
-        True,
         None,
     )
 
 
 def queue_message(label: str, current: dict, old_grid: dict | None, queue: str) -> str | None:
     """Повідомлення для підписника лише про його чергу; None — його черги не стосується."""
-    new_grid = current.get("grid")
-    if not new_grid:
-        return (f"🔔 {label} оновлено, але розібрати картинку не вдалося — "
-                f"перевірте свою чергу {queue} на сайті.")
+    new_grid = current["grid"]
     hours = off_ranges(new_grid.get(queue, ""))
     now_line = ("без світла: " + ", ".join(hours)) if hours else "відключень немає ✅"
     if old_grid is None:
@@ -290,19 +264,6 @@ def queue_message(label: str, current: dict, old_grid: dict | None, queue: str) 
     diff = format_diff({queue: old_grid.get(queue, "")}, {queue: new_grid.get(queue, "")})
     return (f"🔔 {label}: зміни для черги {queue}!\n\n{diff}\n\n"
             f"📋 Тепер {now_line}")
-
-
-def queue_schedule_text(options: dict, queue: str) -> str:
-    """Графік черги на сьогодні й завтра — для /now і після вибору черги."""
-    lines = []
-    for key, name in ((TODAY, "Сьогодні"), (TOMORROW, "Завтра")):
-        grid = (options.get(key) or {}).get("grid")
-        if not grid:
-            lines.append(f"{name}: графіка ще немає" if key == TOMORROW else f"{name}: немає даних")
-            continue
-        hours = off_ranges(grid.get(queue, ""))
-        lines.append(f"{name}: " + (("без світла " + ", ".join(hours)) if hours else "відключень немає ✅"))
-    return "\n".join(lines)
 
 
 def now_kyiv() -> datetime:
@@ -342,92 +303,123 @@ def names_of(names: list[str]) -> str:
     return ", ".join(name for name in names if name)
 
 
+def is_cat(name: str) -> bool:
+    return re.sub(r"[^a-zа-яіїєґ]", "", name.lower()) in CAT_NAMES
+
+
+_cat: dict = {}
+
+
+def all_cats(names: list[str]) -> bool:
+    return bool(names) and all(is_cat(name) for name in names)
+
+
+def card_for(names: list[str], card: dict) -> dict:
+    """Картинка для адрес однієї черги; якщо всі вони «Мусікус» — котик."""
+    if not (all_cats(names) and SEND_IMAGE and CAT_FILE.exists()):
+        return card
+    if not _cat:
+        _cat["png"] = CAT_FILE.read_bytes()  # один словник на всіх: котика вантажимо раз
+    return _cat
+
+
 def with_names(names: list[str], text: str) -> str:
     """Назва адреси першим рядком: «🏠 Дім» над повідомленням про чергу."""
     header = names_of(names)
     return f"{header}\n{text}" if header else text
 
 
+# ---------- розсилка ----------
+# Кожній людині надсилаємо в окремому потоці (до WORKERS одночасно), загальну
+# швидкість стримує tg.call. Картинку черги вантажимо в Telegram один раз, далі
+# всі беруть її за file_id; щоб двоє не вантажили ту саму, завантаження йдуть по черзі.
+_upload_lock = threading.Lock()
+
+
+def remember_ids(cards: list[dict], messages: list) -> None:
+    for card, message in zip(cards, messages):
+        sizes = (message or {}).get("photo") if isinstance(message, dict) else None
+        if sizes:
+            card["id"] = sizes[-1]["file_id"]
+
+
+def as_file(card: dict, name: str) -> tuple[str, bytes, str]:
+    """Картка черги — PNG, фото котика — JPEG."""
+    png = card["png"].startswith(b"\x89PNG")
+    return (f"{name}.{'png' if png else 'jpg'}", card["png"], "image/png" if png else "image/jpeg")
+
+
+def send_photo(token: str, chat_id: str, card: dict, caption: str) -> tuple[bool, int | None]:
+    if not card.get("id"):
+        with _upload_lock:
+            if not card.get("id"):  # поки чекали, інший потік міг уже завантажити
+                ok, result, code = call(token, "sendPhoto", {"chat_id": chat_id, "caption": caption},
+                                        files={"photo": as_file(card, "grafik")})
+                remember_ids([card], [result])
+                return ok, code
+    ok, _, code = call(token, "sendPhoto", {"chat_id": chat_id, "photo": card["id"], "caption": caption})
+    return ok, code
+
+
 def send_album(token: str, chat_id: str, items: list[tuple[dict, str]]) -> None:
     """Кілька картинок одним альбомом; items — (картинка черги, підпис)."""
     usable = [(card, caption) for card, caption in items if card][:10]
-    if not usable:
+    if len(usable) < 2:
+        for card, caption in usable:
+            send_photo(token, chat_id, card, caption)
         return
-    media, files = [], {}
-    for i, (card, caption) in enumerate(usable):
-        if card.get("id"):
-            media.append({"type": "photo", "media": card["id"], "caption": caption})
-        else:
-            files[f"c{i}"] = (f"c{i}.png", card["png"], "image/png")
-            media.append({"type": "photo", "media": f"attach://c{i}", "caption": caption})
-    if len(media) == 1:
-        single = files.get("c0")
-        ok, result, _ = call(token, "sendPhoto", {
-            "chat_id": chat_id, "photo": None if single else media[0]["media"], "caption": media[0]["caption"],
-        }, files={"photo": single} if single else None)
-        result = [result] if ok else []
-    else:
-        ok, result, _ = call(token, "sendMediaGroup", {"chat_id": chat_id, "media": media}, files=files or None)
-    for (card, _), message in zip(usable, result if ok and isinstance(result, list) else []):
-        sizes = (message or {}).get("photo")
-        if sizes:
-            card["id"] = sizes[-1]["file_id"]  # далі Telegram бере картинку за file_id
 
-
-def send_digest(token: str, subs: Subscribers, owner_id: str, options: dict,
-                key: str, now: datetime, unreadable: bool = False) -> bool:
-    """Щоденний графік: власнику — всі черги, підписникам — лише їхня."""
-    morning = key == TODAY
-    day = now.date() if morning else now.date() + timedelta(days=1)
-    title = f"{'☀️' if morning else '🌙'} {TRACKED[key]}, {day:%d.%m}"
-    current = None if unreadable else digest_source(options, key, now.date())
-    missing = (f"{title}: не вдалося розібрати картинку, дивіться на сайті." if unreadable
-               else f"{title}: ще не опубліковано. Напишу, щойно зʼявиться.")
-
-    # Власник з адресами отримує те саме, що й усі; без адрес — повний список черг
-    if owner_id and not subs.places(owner_id):
-        text = (f"{title}: години без світла\n\n{format_schedule(current['grid'])}\n\n"
-                f"{times_line(current.get('date', ''))}" if current else missing)
-        if not send_owner(token, owner_id, title, current or {}, text, bool(current)):
-            return False
-    sent, cards = 0, {}
-
-    def queue_line(queue: str) -> str:
-        hours = off_ranges(current["grid"].get(queue, ""))
-        return "без світла: " + ", ".join(hours) if hours else "відключень немає ✅"
-
-    for sub_id, places in (subs.people() if subs.enabled else {}).items():
-        groups = group_places(places)
-        if not current:
-            ok, code = send_queue(token, sub_id, missing, {})
-        else:
-            for queue in groups:
-                if queue not in cards:
-                    cards[queue] = make_card(key, current, queue, day)
-            if len(groups) == 1:
-                (queue, names), = groups.items()
-                text = (with_names(names, f"{title}, черга {queue}:\n{queue_line(queue)}")
-                        + f"\n\n{times_line(current.get('date', ''))}")
-                ok, code = send_queue(token, sub_id, text, cards[queue])
+    def media() -> tuple[list, dict]:
+        result, files = [], {}
+        for i, (card, caption) in enumerate(usable):
+            if card.get("id"):
+                result.append({"type": "photo", "media": card["id"], "caption": caption})
             else:
-                # Кілька адрес — альбом картинок і під ним текст про кожну
-                send_album(token, sub_id, [(cards[queue], names_of(names) or f"Черга {queue}")
-                                           for queue, names in groups.items()])
-                sections = [f"{names_of(names) + ' — черга' if names_of(names) else 'Черга'} {queue}:\n{queue_line(queue)}"
-                            for queue, names in groups.items()]
-                text = f"{title}\n\n" + "\n\n".join(sections) + f"\n\n{times_line(current.get('date', ''))}"
-                ok, code = send_queue(token, sub_id, text, {})
-        if ok:
-            sent += 1
-        elif code == 403:
-            subs.remove(sub_id)
-        time.sleep(0.05)  # ліміти Telegram
-    print(f"Щоденний графік надіслано підписникам: {sent}")
-    return True
+                files[f"c{i}"] = as_file(card, f"c{i}")
+                result.append({"type": "photo", "media": f"attach://c{i}", "caption": caption})
+        return result, files
+
+    if all(card.get("id") for card, _ in usable):
+        call(token, "sendMediaGroup", {"chat_id": chat_id, "media": media()[0]})
+        return
+    with _upload_lock:
+        items_, files = media()
+        ok, result, _ = call(token, "sendMediaGroup", {"chat_id": chat_id, "media": items_}, files=files or None)
+        remember_ids([card for card, _ in usable], result if ok and isinstance(result, list) else [])
 
 
-def send_owner(token: str, chat_id: str, label: str, current: dict, text: str, with_image: bool) -> bool:
-    """Повне повідомлення власнику (як і раніше). True, якщо текст доставлено."""
+def send_queue(token: str, chat_id: str, text: str, card: dict) -> tuple[bool, int | None]:
+    """Картинка з підписом; якщо з нею не вийшло — той самий текст без неї."""
+    if card and len(text.encode("utf-16-le")) // 2 <= 1024:  # ліміт підпису Telegram
+        ok, code = send_photo(token, chat_id, card, text)
+        if ok or code == 403:
+            return ok, code
+    ok, _, code = call(token, "sendMessage", {
+        "chat_id": chat_id, "text": text, "disable_web_page_preview": "true",
+    })
+    return ok, code
+
+
+def broadcast(cf: Cloudflare, people: dict, deliver: Callable[[str, list], tuple[int, bool]]) -> int:
+    """deliver(chat_id, адреси) → (скільки надіслано, чи заблокував бота). Повертає загальну кількість."""
+    def safe(item):
+        try:
+            return deliver(*item)
+        except Exception as exc:  # одна людина не має зупинити розсилку решті
+            print(f"::warning::Не вдалося надіслати: {type(exc).__name__}: {exc}")
+            return 0, False
+
+    sent = 0
+    with ThreadPoolExecutor(WORKERS) as pool:
+        for chat_id, (count, blocked) in zip(people, pool.map(safe, people.items())):
+            sent += count
+            if blocked:
+                cf.remove(chat_id)  # людина заблокувала бота
+    return sent
+
+
+def send_owner(token: str, chat_id: str, label: str, current: dict, text: str) -> bool:
+    """Повне повідомлення власнику. True, якщо текст доставлено."""
     ok, _, _ = call(token, "sendMessage", {
         "chat_id": chat_id,
         "text": text,
@@ -436,7 +428,7 @@ def send_owner(token: str, chat_id: str, label: str, current: dict, text: str, w
     if not ok:
         return False
     print(f"Надіслано власнику: {label}")
-    if with_image and (SEND_IMAGE or not current.get("grid")):
+    if SEND_IMAGE and current.get("value"):
         # Невдале фото — не причина повторювати вже надісланий текст
         call(token, "sendPhoto", {
             "chat_id": chat_id,
@@ -462,51 +454,78 @@ def make_card(key: str, current: dict, queue: str, day: date | None = None) -> d
         return {}
 
 
-def send_queue(token: str, chat_id: str, text: str, card: dict) -> tuple[bool, int | None]:
-    """Картинка з підписом; якщо з нею не вийшло — той самий текст без неї."""
-    menu = menu_for(chat_id)
-    if card and len(text.encode("utf-16-le")) // 2 <= 1024:  # ліміт підпису Telegram
-        # Файл вантажимо один раз на чергу, далі Telegram бере його за file_id
-        files = None if card.get("id") else {"photo": ("grafik.png", card["png"], "image/png")}
-        ok, result, code = call(token, "sendPhoto", {
-            "chat_id": chat_id, "photo": card.get("id"), "caption": text, "reply_markup": menu,
-        }, files=files)
-        if ok:
-            sizes = result.get("photo") if isinstance(result, dict) else None
-            if sizes:
-                card["id"] = sizes[-1]["file_id"]
-            return True, None
-        if code == 403:
-            return False, code
-    ok, _, code = call(token, "sendMessage", {
-        "chat_id": chat_id, "text": text, "reply_markup": menu, "disable_web_page_preview": "true",
-    })
-    return ok, code
-
-
-def send_subscribers(token: str, subs: Subscribers, key: str,
-                     current: dict, old_grid: dict | None) -> int:
+def send_subscribers(token: str, cf: Cloudflare, key: str, current: dict, old_grid: dict | None) -> int:
     """Розіслати кожному лише його адреси, яких стосується зміна. Повертає кількість надісланих."""
-    sent, texts, cards = 0, {}, {}
-    for sub_id, places in subs.people().items():
+    people = cf.people()
+    queues = {queue for places in people.values() for queue, _ in places}
+    texts = {queue: text for queue in sorted(queues)
+             if (text := queue_message(TRACKED[key], current, old_grid, queue))}
+    cards = {queue: make_card(key, current, queue) for queue in texts}
+    times = times_line(current.get("date", ""))
+
+    def deliver(chat_id: str, places: list) -> tuple[int, bool]:
+        count = 0
         for queue, names in group_places(places).items():
             if queue not in texts:
-                texts[queue] = queue_message(TRACKED[key], current, old_grid, queue)
-            if texts[queue] is None:
                 continue  # цієї черги зміна не стосується
-            if queue not in cards:
-                cards[queue] = make_card(key, current, queue)
-            text = f"{with_names(names, texts[queue])}\n\n{times_line(current.get('date', ''))}"
-            ok, code = send_queue(token, sub_id, text, cards[queue])
-            time.sleep(0.05)  # ліміти Telegram
-            if ok:
-                sent += 1
-            elif code == 403:
-                subs.remove(sub_id)  # людина заблокувала бота
-                break
+            text = with_names(names, CAT_TEXT) if all_cats(names) else f"{with_names(names, texts[queue])}\n\n{times}"
+            ok, code = send_queue(token, chat_id, text,
+                                  card_for(names, cards[queue]))
+            if code == 403:
+                return count, True
+            count += ok
+        return count, False
+
+    sent = broadcast(cf, people, deliver)
     if sent:
         print(f"Надіслано підписникам: {sent}")
     return sent
+
+
+def send_digest(token: str, cf: Cloudflare, owner_id: str, options: dict, key: str, now: datetime) -> bool:
+    """Щоденний графік: власнику без адрес — всі черги, підписникам — лише їхні адреси."""
+    morning = key == TODAY
+    day = now.date() if morning else now.date() + timedelta(days=1)
+    title = f"{'☀️' if morning else '🌙'} {TRACKED[key]}, {day:%d.%m}"
+    current = digest_source(options, key, now.date())
+    missing = f"{title}: ще не опубліковано. Напишу, щойно зʼявиться."
+    times = times_line(current.get("date", "")) if current else ""
+
+    if owner_id and not cf.places(owner_id):
+        text = f"{title}: години без світла\n\n{format_schedule(current['grid'])}\n\n{times}" if current else missing
+        if not send_owner(token, owner_id, title, current or {}, text):
+            return False
+
+    people = cf.people()
+    cards = {}
+    if current:
+        queues = sorted({queue for places in people.values() for queue, _ in places})
+        cards = {queue: make_card(key, current, queue, day) for queue in queues}
+
+    def queue_line(queue: str) -> str:
+        hours = off_ranges(current["grid"].get(queue, ""))
+        return "без світла: " + ", ".join(hours) if hours else "відключень немає ✅"
+
+    def deliver(chat_id: str, places: list) -> tuple[int, bool]:
+        groups = group_places(places)
+        if not current:
+            ok, code = send_queue(token, chat_id, missing, {})
+        elif len(groups) == 1:
+            (queue, names), = groups.items()
+            text = (with_names(names, CAT_TEXT) if all_cats(names)
+                    else with_names(names, f"{title}, черга {queue}:\n{queue_line(queue)}") + f"\n\n{times}")
+            ok, code = send_queue(token, chat_id, text, card_for(names, cards[queue]))
+        else:
+            # Кілька адрес — альбом картинок і під ним текст про кожну
+            send_album(token, chat_id, [(card_for(names, cards[queue]), names_of(names) or f"Черга {queue}")
+                                        for queue, names in groups.items()])
+            sections = [f"{names_of(names) + ' — черга' if names_of(names) else 'Черга'} {queue}:\n{CAT_TEXT if all_cats(names) else queue_line(queue)}"
+                        for queue, names in groups.items()]
+            ok, code = send_queue(token, chat_id, f"{title}\n\n" + "\n\n".join(sections) + f"\n\n{times}", {})
+        return int(ok), code == 403
+
+    print(f"Щоденний графік надіслано підписникам: {broadcast(cf, people, deliver)}")
+    return True
 
 
 def card_days(options: dict, today: date) -> dict[str, dict[str, str]]:
@@ -523,7 +542,7 @@ def card_days(options: dict, today: date) -> dict[str, dict[str, str]]:
     return days
 
 
-def upload_cards(worker: WorkerSubscribers, state: dict, options: dict) -> int:
+def upload_cards(cf: Cloudflare, state: dict, options: dict) -> int:
     """Намалювати картинки всіх черг і передати в Cloudflare — лише ті, що змінилися."""
     today = now_kyiv().date()
     done = state.setdefault("cards", {})
@@ -539,7 +558,7 @@ def upload_cards(worker: WorkerSubscribers, state: dict, options: dict) -> int:
                 name = f"{day_iso}:{queue}"
                 if len(row) != 48 or done.get(name) == mark:
                     continue
-                worker.upload_card(day_iso, queue, row, draw_card(queue, row, title))
+                cf.upload_card(day_iso, queue, row, draw_card(queue, row, title))
                 done[name] = mark
                 uploaded += 1
     except Exception as exc:
@@ -556,27 +575,17 @@ def upload_cards(worker: WorkerSubscribers, state: dict, options: dict) -> int:
 def main() -> int:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-
-    try:
-        local_subs = Subscribers()
-    except RuntimeError as exc:
-        print(f"::error::{exc}")
-        return 1
-    # Якщо налаштовано Cloudflare — підписники й команди там, інакше все тут
-    worker = WorkerSubscribers()
-    subs = worker if worker.enabled else local_subs
+    cf = Cloudflare()
     failed = False
-    if not subs.enabled:
-        print("::warning::Секрет SUBSCRIBERS_KEY не задано — вибір черги вимкнено, працює лише TELEGRAM_CHAT_ID.")
+    if not cf.enabled:
+        print("::warning::Не задано WORKER_URL / WORKER_KEY — підписників немає, надсилаємо лише власнику.")
 
-    dry_run = not token or not (chat_id or subs.enabled)
-    bot_username = None
+    dry_run = not token or not (chat_id or cf.enabled)
     if dry_run:
         print("DRY RUN: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не задані — "
               "повідомлення не надсилаються, але state.json оновлюється.")
     else:
-        ok, me, code = call(token, "getMe", timeout=20)
-        bot_username = (me or {}).get("username") if isinstance(me, dict) else None
+        ok, _, code = call(token, "getMe", timeout=20)
         if not ok:
             print(f"::error::Telegram недоступний або некоректний TELEGRAM_BOT_TOKEN ({code})")
             return 1
@@ -588,21 +597,14 @@ def main() -> int:
     unread = state.setdefault("unread", {})  # графіки, картинку яких поки не розібрали
     fetched_any = False
     sent_any = False
-    owner_cache: dict[str, bool] = {}
 
     def owner_subscribed() -> bool:
         """Власник обрав адреси — шлемо йому те саме, що й усім, без повного списку черг."""
-        if "value" not in owner_cache:
-            value = False
-            if chat_id and subs.enabled:
-                try:
-                    if worker.enabled:
-                        worker.load()
-                    value = bool(subs.places(chat_id))
-                except WorkerError as exc:
-                    print(f"::warning::{exc}")
-            owner_cache["value"] = value
-        return owner_cache["value"]
+        try:
+            cf.load()
+        except WorkerError as exc:
+            print(f"::warning::{exc}")
+        return bool(chat_id and cf.places(chat_id))
 
     for key, label in TRACKED.items():
         try:
@@ -623,8 +625,8 @@ def main() -> int:
         previous = options.get(key)
         if unchanged(previous, current):
             if not previous.get("grid"):
-                # Стан без розпізнаних годин (старша версія або збій завантаження) —
-                # доповнюємо, інакше /now показував би «немає даних»
+                # Стан без розпізнаних годин (збій завантаження) — доповнюємо,
+                # інакше «Мій графік» показував би «немає даних»
                 previous["grid"] = try_grid(previous["value"], f"зображення {key}")
             unread.pop(key, None)
             continue  # нічого не змінилося — навіть картинку не завантажуємо
@@ -637,24 +639,23 @@ def main() -> int:
             continue
 
         stamp = f"{current['value']}|{current['date']}"
-        fails = 0
         if current["grid"]:
             unread.pop(key, None)
         else:
             # Новий графік не приймаємо, доки не розберемо: Cloudflare бачить, що він
-            # відрізняється від збереженого, і запускає нас знову кожні 3 хвилини
+            # відрізняється від збереженого, і запускає нас знову за хвилину-дві
             known = unread.get(key, {})
             fails = known.get("count", 0) + 1 if known.get("stamp") == stamp else 1
             unread[key] = {"stamp": stamp, "count": fails}
             if fails >= GIVE_UP_AFTER:
                 options[key] = current
                 unread.pop(key)
-                continue
-            print(f"{label}: картинка ще не готова, спроба {fails}")
+            else:
+                print(f"{label}: картинка ще не готова, спроба {fails}")
             continue
 
         baseline, rollover = pick_baseline(key, current, options)
-        text, with_image, old_grid = build_message(label, current, baseline, rollover)
+        text, old_grid = build_message(label, current, baseline, rollover)
 
         if text is None:
             print(f"{label}: файл оновлено, але клітинки не змінилися")
@@ -668,26 +669,22 @@ def main() -> int:
             # Спершу власник: якщо Telegram недоступний, нікому не надсилаємо й
             # повторимо наступного разу (без дублів для підписників)
             delivered = (not chat_id or owner_done.get(key) == stamp or owner_subscribed()
-                         or send_owner(token, chat_id, label, current, text, with_image))
-            if delivered and subs.enabled:
+                         or send_owner(token, chat_id, label, current, text))
+            if delivered and cf.enabled:
                 owner_done[key] = stamp  # при повторі власнику вдруге не шлемо
                 try:
-                    if worker.enabled:
-                        worker.load()
-                    send_subscribers(token, subs, key, current, old_grid)
+                    cf.load()
+                    send_subscribers(token, cf, key, current, old_grid)
                 except WorkerError as exc:
                     print(f"::error::{exc}")
                     delivered, failed = False, True
             sent_any = sent_any or delivered
 
         if delivered:
-            if not fails:
-                options[key] = current
+            options[key] = current
             owner_done.pop(key, None)
         else:
             # Стан не оновлюємо — наступний запуск спробує надіслати ще раз
-            if fails:
-                unread[key]["count"] -= 1
             print(f"::warning::{label}: не надіслано, повторимо наступного разу")
 
     # Якщо новий графік так і не розібрали, старий за чинний не видаємо
@@ -699,39 +696,28 @@ def main() -> int:
     digest = None if dry_run or first_run else due_digest(state, now)
     if digest and digest[1] in hidden:
         # Новий графік ще не розібрали — щоденну розсилку відкладаємо до наступного запуску
-        print(f"Щоденний графік відкладено: картинку ще не розібрано")
+        print("Щоденний графік відкладено: картинку ще не розібрано")
         digest = None
     if digest:
         name, key = digest
         try:
-            if worker.enabled:
-                worker.load()
-            if send_digest(token, subs, chat_id, options, key, now):
+            cf.load()
+            if send_digest(token, cf, chat_id, options, key, now):
                 state.setdefault("digest", {})[name] = now.date().isoformat()
                 sent_any = True
         except WorkerError as exc:
             print(f"::error::{exc}")
             failed = True
 
-    # Команди й кнопки — після розсилки, щоб /now показував свіжий графік
-    if not dry_run and worker.enabled:
+    # Графік і картинки для кнопок бота — після розсилки, щоб були найсвіжішими
+    if not dry_run and cf.enabled:
         try:
-            worker.sync(visible, state.get("digest", {}))
-            upload_cards(worker, state, visible)
-            moved = worker.import_from(local_subs)
-            if moved:
-                print(f"Перенесено підписників у Cloudflare: {moved}")
-            worker.ensure_webhook(token, state)
+            cf.sync(visible, state.get("digest", {}))
+            upload_cards(cf, state, visible)
+            cf.ensure_webhook(token, state)
         except WorkerError as exc:
             print(f"::error::{exc}")
             failed = True
-    elif not dry_run and subs.enabled:
-        handled = process_updates(
-            token, state, subs, lambda q: queue_schedule_text(visible, q), INFO_TEXT,
-            bot_username=bot_username,
-        )
-        if handled:
-            print(f"Оброблено повідомлень від користувачів: {handled}")
 
     if not owner_done:
         del state["owner_done"]
@@ -739,7 +725,7 @@ def main() -> int:
         del state["unread"]
     save_state(state)
     try:
-        if subs.save():
+        if cf.save():
             print("Список підписників оновлено")
     except WorkerError as exc:
         print(f"::warning::{exc}")

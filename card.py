@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from io import BytesIO
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 from gpv_parser import off_ranges
 
-# Arial — Windows, Liberation Sans — Ubuntu (GitHub Actions); розміри літер однакові
+# Шрифт лежить у репозиторії (fonts/, ліцензія SIL OFL) — нічого не треба встановлювати.
+# Запасні: Arial на Windows або системний Liberation Sans; розміри літер однакові.
+FONT_DIR = Path(__file__).with_name("fonts")
 FONTS = {
     True: ("LiberationSans-Bold.ttf", "arialbd.ttf"),
     False: ("LiberationSans-Regular.ttf", "arial.ttf"),
@@ -18,8 +22,9 @@ BACK, INK, MUTED = (246, 248, 251), (24, 39, 61), (98, 112, 132)
 ON, OFF, OFF_NOTE = (255, 205, 84), (45, 62, 88), (205, 215, 230)
 
 
+@lru_cache(maxsize=None)
 def _font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
-    for name in FONTS[bold]:
+    for name in (str(FONT_DIR / FONTS[bold][0]), *FONTS[bold]):
         try:
             return ImageFont.truetype(name, size)
         except OSError:
