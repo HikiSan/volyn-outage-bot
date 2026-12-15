@@ -29,7 +29,7 @@ const TOMORROW = "pw_gpv_image_tomorrow";
 
 const RIVNE_PAGE = "https://www.roe.vsei.ua/disconnections";
 const RIVNE_EVERY = 3; // хв: сторінка Рівного велика, тож дивимося її рідше, ніж Волинь
-const VERSION = "Волинь і Рівне (обл.), нагадування за 15 хв (нічні — о 22:45 і 07:00, вимкнення для кожної адреси), /stats, привітання, зворотний зв'язок, режим розробника, пасхалки файлом";
+const VERSION = "Волинь і Рівне (обл.), нагадування за 15 хв (нічні — о 22:45 і 07:00, вимкнення для кожної адреси), /stats, привітання, зворотний зв'язок, режим розробника, оптимізовано, пасхалки файлом";
 
 const NUMBERS = [1, 2, 3, 4, 5, 6].flatMap((n) => [`${n}.1`, `${n}.2`]);
 // Області: код для кнопок → назва, префікс черги, підказка, де дізнатися чергу
@@ -153,6 +153,7 @@ function menuFor(chatId) {
 
 let botUsername = null; // кеш між запитами
 let ownerId = ""; // chat id власника з OWNER_ID — оновлюється на кожному запиті
+let setupDone = ""; // разові справи вже зроблено в цьому екземплярі Worker
 let lastDispatch = 0; // коли востаннє запускали GitHub (у межах одного екземпляра Worker)
 const DISPATCH_GAP = 100_000; // мс: GitHub ще працює над попереднім запуском — не дублюємо
 const FALLBACK_EVERY = 3; // хв: як часто запускати GitHub, коли сайт не відповідає Cloudflare
@@ -191,8 +192,11 @@ export default {
   async scheduled(event, env) {
     ownerId = String(env.OWNER_ID || "").trim();
     try {
-      await migrateMutes(env);
-      await syncProfile(env);
+      if (setupDone !== PROFILE_MARK) {
+        await migrateMutes(env);
+        await syncProfile(env);
+        setupDone = PROFILE_MARK; // у цьому екземплярі Worker більше не перевіряємо
+      }
       await remind(event, env);
     } catch (err) {
       // Нагадування не має зупинити перевірку графіка
@@ -324,9 +328,10 @@ async function bump(env, field) {
   }
 }
 
-const kyivTime = (ms) => new Intl.DateTimeFormat("uk-UA", {
+const KYIV_TIME = new Intl.DateTimeFormat("uk-UA", {
   timeZone: "Europe/Kiev", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit",
-}).format(new Date(ms)).replace(",", "");
+});
+const kyivTime = (ms) => KYIV_TIME.format(new Date(ms)).replace(",", "");
 
 // Коли обленерго завантажило картинку (PHP uniqid у назві файлу)
 function uploadedAt(item) {
@@ -336,15 +341,10 @@ function uploadedAt(item) {
 
 async function statsText(env) {
   const people = [];
-  let cursor;
-  do {
-    const page = await env.BOT_KV.list({ prefix: "sub:", cursor });
-    for (const key of page.keys) {
-      const places = placesFrom(key.metadata);
-      if (places.length) people.push({ id: key.name.slice(4), places, since: key.metadata.s });
-    }
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
+  for (const key of await listAll(env, "sub:")) {
+    const places = placesFrom(key.metadata);
+    if (places.length) people.push({ id: key.name.slice(4), places, since: key.metadata.s });
+  }
 
   const all = people.flatMap((person) => person.places);
   const groups = people.filter((person) => person.id.startsWith("-")).length;
@@ -396,17 +396,24 @@ async function statsText(env) {
   ].join("\n");
 }
 
-async function listSubs(env) {
-  const subs = {};
+// Усі ключі з префіксом (KV віддає до 1000 за раз). Кожен виклик list — це «перелік» у лімітах KV.
+async function listAll(env, prefix) {
+  const keys = [];
   let cursor;
   do {
-    const page = await env.BOT_KV.list({ prefix: "sub:", cursor });
-    for (const key of page.keys) {
-      const places = placesFrom(key.metadata);
-      if (places.length) subs[key.name.slice(4)] = places;
-    }
+    const page = await env.BOT_KV.list({ prefix, cursor });
+    keys.push(...page.keys);
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
+  return keys;
+}
+
+async function listSubs(env) {
+  const subs = {};
+  for (const key of await listAll(env, "sub:")) {
+    const places = placesFrom(key.metadata);
+    if (places.length) subs[key.name.slice(4)] = places;
+  }
   return subs;
 }
 
@@ -419,17 +426,12 @@ const setQuiet = ([queue, name], quiet) => (quiet ? [queue, name, 1] : [queue, n
 // (у безкоштовному тарифі KV — до 1000 переліків на добу).
 async function migrateMutes(env) {
   if (await env.BOT_KV.get("mute-migrated")) return;
-  let cursor;
-  do {
-    const page = await env.BOT_KV.list({ prefix: "mute:", cursor });
-    for (const key of page.keys) {
-      const chatId = key.name.slice(5);
-      const places = await getPlaces(env, chatId);
-      if (places.length) await savePlaces(env, chatId, places.map((place) => setQuiet(place, true)));
-      await env.BOT_KV.delete(key.name);
-    }
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
+  for (const key of await listAll(env, "mute:")) {
+    const chatId = key.name.slice(5);
+    const places = await getPlaces(env, chatId);
+    if (places.length) await savePlaces(env, chatId, places.map((place) => setQuiet(place, true)));
+    await env.BOT_KV.delete(key.name);
+  }
   await env.BOT_KV.put("mute-migrated", "1");
 }
 
@@ -813,16 +815,7 @@ const letterText = (letter) =>
 
 // ---------- режим розробника (лише власник) ----------
 
-async function inboxKeys(env) {
-  const keys = [];
-  let cursor;
-  do {
-    const page = await env.BOT_KV.list({ prefix: "inbox:", cursor });
-    keys.push(...page.keys.map((key) => key.name));
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
-  return keys; // новіші першими
-}
+const inboxKeys = async (env) => (await listAll(env, "inbox:")).map((key) => key.name); // новіші першими
 const letterAt = (key) => 9e12 - Number(key.split(":")[1]);
 
 async function unreadCount(env, keys) {
@@ -1181,13 +1174,14 @@ const QUIET_FROM = 23, QUIET_TO = 7;
 
 const addDays = (day, count) => new Date(Date.parse(day) + count * 86400000).toISOString().slice(0, 10);
 
+const KYIV_PARTS = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Europe/Kiev", hourCycle: "h23",
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+});
+const kyivParts = (ms) => Object.fromEntries(KYIV_PARTS.formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
+
 function kyivMoment(ms) {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-CA", {
-      timeZone: "Europe/Kiev", hourCycle: "h23",
-      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
-    }).formatToParts(new Date(ms)).map((p) => [p.type, p.value])
-  );
+  const parts = kyivParts(ms);
   return { day: `${parts.year}-${parts.month}-${parts.day}`, slot: Number(parts.hour) * 2 + (parts.minute >= "30" ? 1 : 0) };
 }
 
@@ -1303,19 +1297,26 @@ async function remind(event, env) {
   }
   if (!texts.size) return;
 
-  const letters = [];
-  for (const [chatId, all] of Object.entries(await listSubs(env))) {
-    const places = all.filter((place) => !isQuiet(place)); // адреси з 🔕 пропускаємо
-    const sections = [...byQueue(places)]
-      .filter(([queue]) => texts.has(queue))
-      .map(([queue, names]) => names.every((name) => name && isCat(name))
-        ? `🐱 ${names.join(", ")}: ${CAT_TEXT}`
-        : [names.filter(Boolean).join(", "), texts.get(queue)].filter(Boolean).join("\n"));
-    if (sections.length) letters.push([chatId, sections.join("\n\n")]);
+  // Адресатів хвилі рахуємо один раз (перша частина) і кладемо в KV на 15 хв: наступні 9 частин
+  // беруть список звідти, а не перелічують усіх підписників щохвилини (ліміт переліків KV — 1000/добу)
+  const waveId = `${day}:${wave.slot}:${wave.morning ? "m" : wave.night ? "n" : "s"}`;
+  let letters = null;
+  if (batch > 0) {
+    const cached = JSON.parse((await env.BOT_KV.get("wave")) || "null");
+    if (cached?.id === waveId) letters = cached.letters;
   }
-  await Promise.all(letters.slice(batch * REMIND_BATCH, (batch + 1) * REMIND_BATCH).map(async ([chatId, text]) => {
+  if (!letters) {
+    letters = await waveLetters(env, texts);
+    if (batch === 0) {
+      // Якщо всі вмістилися в першу частину, решті частин нічого робити — зберігаємо порожній список
+      // Не вдалося зберегти — не страшно: наступні частини перелічать підписників самі
+      await env.BOT_KV.put("wave", JSON.stringify({ id: waveId, letters: letters.length > REMIND_BATCH ? letters : [] }),
+        { expirationTtl: 900 }).catch((err) => console.error("wave cache failed:", err && err.message));
+    }
+  }
+  await Promise.all(letters.slice(batch * REMIND_BATCH, (batch + 1) * REMIND_BATCH).map(async ([chatId, groups]) => {
     try {
-      const sent = await send(env, chatId, text);
+      const sent = await send(env, chatId, letterOf(groups, texts));
       if (sent.error_code === 403) await forget(env, chatId, "blocked"); // бота заблокували
     } catch (err) {
       console.error("reminder failed:", err && err.message);
@@ -1323,14 +1324,26 @@ async function remind(event, env) {
   }));
 }
 
+// Кому надіслати в цій хвилі: [[chat_id, [[черга, [назви]], ...]], ...]; адреси з 🔕 пропускаємо.
+// Текст тут не складаємо: у кожній частині хвилі він свій («через 15 хв», «через 14 хв»…)
+async function waveLetters(env, texts) {
+  const letters = [];
+  for (const [chatId, all] of Object.entries(await listSubs(env))) {
+    const groups = [...byQueue(all.filter((place) => !isQuiet(place)))].filter(([queue]) => texts.has(queue));
+    if (groups.length) letters.push([chatId, groups]);
+  }
+  return letters;
+}
+
+const letterOf = (groups, texts) => groups
+  .map(([queue, names]) => names.every((name) => name && isCat(name))
+    ? `🐱 ${names.join(", ")}: ${CAT_TEXT}`
+    : [names.filter(Boolean).join(", "), texts.get(queue)].filter(Boolean).join("\n"))
+  .join("\n\n");
+
 // Чи час щоденного графіка. Повторюємо пів години, доки GitHub не підтвердить розсилку.
 async function digestDue(event, env) {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-CA", {
-      timeZone: "Europe/Kiev", hourCycle: "h23",
-      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
-    }).formatToParts(new Date(event.scheduledTime)).map((p) => [p.type, p.value])
-  );
+  const parts = kyivParts(event.scheduledTime);
   const name = { "06": "morning", "21": "evening" }[parts.hour];
   if (!name || Number(parts.minute) >= 30) return false;
   const done = JSON.parse((await env.BOT_KV.get("digest")) || "{}");
@@ -1361,10 +1374,10 @@ async function rivneMark(html) {
 }
 
 // Чи змінилася таблиця Рівного. Поки GitHub жодного разу її не прочитав, не турбуємо його
-async function rivneChanged(event, env) {
+async function rivneChanged(event, schedule) {
   const minute = new Date(event.scheduledTime).getUTCMinutes();
   if (minute % RIVNE_EVERY) return false;
-  const known = JSON.parse((await env.BOT_KV.get("schedule")) || "{}").rivne;
+  const known = schedule.rivne;
   if (!known?.mark) return false;
   try {
     return (await rivneMark(await rivnePage())) !== known.mark;
@@ -1376,8 +1389,9 @@ async function rivneChanged(event, env) {
 
 async function checkSchedule(event, env) {
   let needRun;
+  let known = {};
   try {
-    const known = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
+    known = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
     const stamps = await Promise.all([TODAY, TOMORROW].map(async (key) => {
       const response = await fetch(SCHEDULE_API + key, { headers: { Accept: "application/ld+json" } });
       if (!response.ok) throw new Error(`schedule API ${response.status}`);
@@ -1393,7 +1407,7 @@ async function checkSchedule(event, env) {
     console.error("schedule check failed:", err && err.message);
     needRun = new Date(event.scheduledTime).getUTCMinutes() % FALLBACK_EVERY === 0;
   }
-  if (!needRun && !(await rivneChanged(event, env)) && !(await digestDue(event, env))) return;
+  if (!needRun && !(await rivneChanged(event, known)) && !(await digestDue(event, env))) return;
   if (Date.now() - lastDispatch < DISPATCH_GAP) return;
 
   const response = await fetch(
