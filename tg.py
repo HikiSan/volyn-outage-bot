@@ -12,6 +12,7 @@ TELEGRAM_API = "https://api.telegram.org/bot"
 # Telegram дозволяє близько 30 повідомлень на секунду загалом — тримаємо запас
 RATE = 25
 SENDING = {"sendMessage", "sendPhoto", "sendMediaGroup"}
+NETWORK_DELAYS = (3, 10, 20)  # паузи перед повтором, якщо з'єднання з Telegram не вдалося, с
 
 _local = threading.local()
 _lock = threading.Lock()
@@ -36,6 +37,11 @@ def _throttle(count: int) -> None:
         time.sleep(start - now)
 
 
+def _not_sent(exc: requests.RequestException) -> bool:
+    """Чи запит точно не дійшов до Telegram: з'єднання навіть не встановилося."""
+    return isinstance(exc, requests.ConnectTimeout) or "NewConnectionError" in repr(exc)
+
+
 def call(token: str, method: str, data: dict | None = None, timeout: int = 40,
          files: dict | None = None) -> tuple[bool, object, int | None]:
     """
@@ -52,11 +58,18 @@ def call(token: str, method: str, data: dict | None = None, timeout: int = 40,
         media = (data or {}).get("media")
         _throttle(len(media) if isinstance(media, list) else 1)
 
-    for attempt in range(2):
+    delays = iter(NETWORK_DELAYS)
+    asked_to_wait = False
+    while True:
         try:
             response = _session().post(f"{TELEGRAM_API}{token}/{method}", data=payload,
                                        timeout=timeout, files=files)
         except requests.RequestException as exc:
+            # Надсилання повторюємо, лише якщо воно точно не дійшло, інакше буде дубль
+            delay = next(delays, None) if method not in SENDING or _not_sent(exc) else None
+            if delay is not None:
+                time.sleep(delay)
+                continue
             print(f"::warning::Telegram {method} не вдався: {type(exc).__name__}")
             return False, None, None
         try:
@@ -67,9 +80,9 @@ def call(token: str, method: str, data: dict | None = None, timeout: int = 40,
             return True, body.get("result"), None
         code = body.get("error_code", response.status_code)
         wait = (body.get("parameters") or {}).get("retry_after")
-        if code == 429 and attempt == 0 and isinstance(wait, int) and wait <= 30:
+        if code == 429 and not asked_to_wait and isinstance(wait, int) and wait <= 30:
+            asked_to_wait = True
             time.sleep(wait)  # Telegram попросив зачекати — пробуємо ще раз
             continue
         print(f"::warning::Telegram {method} не вдався: {code} {str(body.get('description', ''))[:200]}")
         return False, None, code
-    return False, None, 429
