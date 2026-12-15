@@ -22,7 +22,12 @@ class Subscribers:
         key = (key if key is not None else os.getenv("SUBSCRIBERS_KEY", "")).strip()
         self.path = path
         self.enabled = bool(key)
-        self._fernet = Fernet(key.encode()) if key else None
+        try:
+            self._fernet = Fernet(key.encode()) if key else None
+        except ValueError as exc:
+            raise RuntimeError(
+                "Секрет SUBSCRIBERS_KEY має неправильний формат — потрібен рядок із 44 символів"
+            ) from exc
         self.data: dict[str, str] = {}
         self._loaded: dict[str, str] = {}
         if self.enabled and path.exists():

@@ -311,7 +311,7 @@ def main() -> int:
         print(f"::error::{exc}")
         return 1
     if not subs.enabled:
-        print("Секрет SUBSCRIBERS_KEY не задано — вибір черги вимкнено, працює лише TELEGRAM_CHAT_ID.")
+        print("::warning::Секрет SUBSCRIBERS_KEY не задано — вибір черги вимкнено, працює лише TELEGRAM_CHAT_ID.")
 
     dry_run = not token or not (chat_id or subs.enabled)
     bot_username = None
