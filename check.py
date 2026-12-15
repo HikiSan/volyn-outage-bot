@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -64,6 +65,7 @@ RETRY_DELAYS = (5, 10, 15)  # паузи між спробами в межах �
 WARN_AFTER = 3  # після стількох невдалих запусків кажемо, що картинку не розібрати
 GIVE_UP_AFTER = 40  # і після стількох припиняємо спроби (близько 2 годин)
 NO_CHANGES = "Клітинки графіка не змінилися"
+WEEKDAYS = ("Понеділок", "Вівторок", "Середа", "Четвер", "Пʼятниця", "Субота", "Неділя")
 FOOTER = "ℹ️ Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan"
 
 try:
@@ -419,6 +421,50 @@ def send_subscribers(token: str, subs: Subscribers, owner_id: str, key: str,
     return sent
 
 
+def card_days(options: dict, today: date) -> dict[str, dict[str, str]]:
+    """Розпізнані графіки за днями (сьогодні й завтра): {"2026-12-15": {"1.1": "0011…"}}."""
+    days = {}
+    for key in (TOMORROW, TODAY):  # «сьогодні» важливіше за вчорашній «завтра»
+        item = options.get(key) or {}
+        published = kyiv_day(item.get("date", ""))
+        if not item.get("grid") or not published:
+            continue
+        day = published + timedelta(days=1 if key == TOMORROW else 0)
+        if today <= day <= today + timedelta(days=1):
+            days[day.isoformat()] = item["grid"]
+    return days
+
+
+def upload_cards(worker: WorkerSubscribers, state: dict, options: dict) -> int:
+    """Намалювати картинки всіх черг і передати в Cloudflare — лише ті, що змінилися."""
+    today = now_kyiv().date()
+    done = state.setdefault("cards", {})
+    for name in [name for name in done if name[:10] < today.isoformat()]:
+        del done[name]  # минулі дні забуваємо, у Cloudflare вони зникнуть самі
+    uploaded = 0
+    try:
+        for day_iso, grid in card_days(options, today).items():
+            day = date.fromisoformat(day_iso)
+            title = f"{WEEKDAYS[day.weekday()]}, {day:%d.%m.%Y}"
+            for queue, row in sorted(grid.items()):
+                mark = hashlib.sha256(f"{title}|{row}".encode()).hexdigest()[:12]
+                name = f"{day_iso}:{queue}"
+                if len(row) != 48 or done.get(name) == mark:
+                    continue
+                worker.upload_card(day_iso, queue, row, draw_card(queue, row, title))
+                done[name] = mark
+                uploaded += 1
+    except Exception as exc:
+        # Не страшно: решту картинок передамо наступного запуску
+        print(f"::warning::Картинки черг не передано в Cloudflare: {exc}")
+    finally:
+        if not done:
+            state.pop("cards", None)
+    if uploaded:
+        print(f"Картинок черг передано в Cloudflare: {uploaded}")
+    return uploaded
+
+
 def main() -> int:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -566,6 +612,7 @@ def main() -> int:
     if not dry_run and worker.enabled:
         try:
             worker.sync(visible, state.get("digest", {}))
+            upload_cards(worker, state, visible)
             moved = worker.import_from(local_subs)
             if moved:
                 print(f"Перенесено підписників у Cloudflare: {moved}")

@@ -74,6 +74,21 @@ class WorkerSubscribers(Subscribers):
         """Передати розпізнаний графік (для /now) і які щоденні розсилки вже зроблено."""
         self._request("POST", "/api/sync", {"options": options, "digest": digest or {}})
 
+    def upload_card(self, day: str, queue: str, row: str, png: bytes) -> None:
+        """Картинка черги на день — Cloudflare надсилає її, коли людина обирає чергу."""
+        try:
+            response = requests.post(
+                f"{self.url}/api/card", params={"day": day, "q": queue, "row": row},
+                data=png, timeout=20,
+                headers={"Authorization": f"Bearer {self.key}", "Content-Type": "image/png",
+                         "User-Agent": "volyn-outage-bot"},
+            )
+        except requests.RequestException as exc:
+            raise WorkerError(f"Cloudflare /api/card: {type(exc).__name__}") from exc
+        if not response.ok:
+            hint = " — оновіть worker.js у Cloudflare" if response.status_code == 404 else ""
+            raise WorkerError(f"Cloudflare /api/card: HTTP {response.status_code}{hint}")
+
     def import_from(self, old: Subscribers) -> int:
         """Одноразово перенести підписників із subscribers.enc."""
         count = len(old.data)
