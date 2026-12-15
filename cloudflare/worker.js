@@ -1,0 +1,314 @@
+/**
+ * Миттєві відповіді Telegram-бота (Cloudflare Workers).
+ *
+ *  - Telegram надсилає сюди кожне повідомлення (webhook), відповідь іде одразу.
+ *  - Підписники зберігаються у Workers KV: ключ "sub:<chat_id>", черга в metadata.
+ *  - За Cron Trigger дивимося, чи змінився графік на сайті, і якщо так —
+ *    запускаємо GitHub Actions, який розбирає картинку й розсилає зміни.
+ *
+ * Налаштування в Cloudflare (Settings):
+ *   KV binding  BOT_KV
+ *   Secrets     TELEGRAM_BOT_TOKEN, WORKER_KEY, GITHUB_TOKEN
+ *   Cron        *\/3 * * * *   (без зворотної риски)
+ */
+
+const GITHUB_REPO = "HikiSan/volyn-outage-bot";
+const GITHUB_WORKFLOW = "monitor.yml";
+const GITHUB_BRANCH = "main";
+const SCHEDULE_API = "https://api-voe-poweron.inneti.net/api/options?option_key=";
+const TODAY = "pw_gpv_image_today";
+const TOMORROW = "pw_gpv_image_tomorrow";
+
+const QUEUES = [1, 2, 3, 4, 5, 6].flatMap((n) => [`${n}.1`, `${n}.2`]);
+const COMMANDS = new Set(["/start", "/cherga", "/queue", "/stop", "/now", "/status", "/help"]);
+const FOOTER = "ℹ️ Проєкт некомерційний. З питань і пропозицій пишіть у Telegram: @Hikisan";
+const HELP =
+  "Команди:\n" +
+  "/cherga — обрати або змінити чергу\n" +
+  "/now — графік вашої черги на сьогодні й завтра\n" +
+  "/stop — відписатися\n\n" +
+  "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції.";
+const KEYBOARD = {
+  inline_keyboard: [1, 2, 3, 4, 5, 6].map((n) =>
+    [`${n}.1`, `${n}.2`].map((q) => ({ text: `Черга ${q}`, callback_data: `q:${q}` }))
+  ),
+};
+
+let botUsername = null; // кеш між запитами
+
+export default {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+
+    if (path === "/" && request.method === "GET") return statusPage(env);
+    if (!env.WORKER_KEY || !env.BOT_KV) return new Response("not configured", { status: 503 });
+
+    if (path === "/telegram" && request.method === "POST") {
+      const expected = await webhookSecret(env.WORKER_KEY);
+      if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== expected) {
+        return new Response("forbidden", { status: 403 });
+      }
+      try {
+        await handleUpdate(await request.json(), env);
+      } catch (err) {
+        // 200 у будь-якому разі: інакше Telegram повторював би те саме повідомлення
+        console.error("update failed:", err && err.message);
+      }
+      return new Response("ok");
+    }
+
+    if (path.startsWith("/api/")) {
+      if (request.headers.get("Authorization") !== `Bearer ${env.WORKER_KEY}`) {
+        return new Response("forbidden", { status: 403 });
+      }
+      return api(path, request, env);
+    }
+    return new Response("not found", { status: 404 });
+  },
+
+  async scheduled(event, env) {
+    await checkSchedule(event, env);
+  },
+};
+
+// ---------- сторінка стану (без секретів) ----------
+
+function statusPage(env) {
+  const row = (name) => `${env[name] ? "OK " : "НЕМАЄ"}  ${name}`;
+  const names = ["BOT_KV", "TELEGRAM_BOT_TOKEN", "WORKER_KEY", "GITHUB_TOKEN"];
+  return new Response("Бот графіка відключень\n\n" + names.map(row).join("\n") + "\n", {
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
+}
+
+// ---------- API для GitHub Actions ----------
+
+async function api(path, request, env) {
+  if (path === "/api/subscribers" && request.method === "GET") {
+    return Response.json({ subs: await listSubs(env) });
+  }
+  if (request.method !== "POST") return new Response("not found", { status: 404 });
+  const body = await request.json();
+
+  if (path === "/api/sync") {
+    // Записуємо лише зміни: у безкоштовному тарифі кількість записів обмежена
+    const next = JSON.stringify(body.options || {});
+    const changed = (await env.BOT_KV.get("schedule")) !== next;
+    if (changed) await env.BOT_KV.put("schedule", next);
+    return Response.json({ ok: true, changed });
+  }
+  if (path === "/api/import") {
+    // Перенесення зі старого списку; вибір, уже зроблений тут, не затираємо
+    for (const [id, queue] of Object.entries(body.subs || {})) {
+      if (QUEUES.includes(queue) && !(await getSub(env, id))) await setSub(env, id, queue);
+    }
+    return Response.json({ ok: true });
+  }
+  if (path === "/api/remove") {
+    for (const id of body.ids || []) await env.BOT_KV.delete(`sub:${id}`);
+    return Response.json({ ok: true });
+  }
+  return new Response("not found", { status: 404 });
+}
+
+// ---------- підписники ----------
+
+async function getSub(env, chatId) {
+  const { metadata } = await env.BOT_KV.getWithMetadata(`sub:${chatId}`);
+  return metadata ? metadata.q : null;
+}
+
+async function setSub(env, chatId, queue) {
+  if ((await getSub(env, chatId)) === queue) return;
+  await env.BOT_KV.put(`sub:${chatId}`, "1", { metadata: { q: queue } });
+}
+
+async function listSubs(env) {
+  const subs = {};
+  let cursor;
+  do {
+    const page = await env.BOT_KV.list({ prefix: "sub:", cursor });
+    for (const key of page.keys) if (key.metadata) subs[key.name.slice(4)] = key.metadata.q;
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return subs;
+}
+
+// ---------- Telegram ----------
+
+async function tg(env, method, data) {
+  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!body.ok) console.error(`Telegram ${method}: ${body.error_code} ${body.description}`);
+  return body;
+}
+
+function send(env, chatId, text, keyboard) {
+  return tg(env, "sendMessage", {
+    chat_id: chatId,
+    text: `${text}\n\n${FOOTER}`,
+    disable_web_page_preview: true,
+    ...(keyboard ? { reply_markup: keyboard } : {}),
+  });
+}
+
+async function handleUpdate(update, env) {
+  if (update.callback_query) return onButton(update.callback_query, env);
+  if (update.my_chat_member) {
+    // Бота заблокували або видалили з групи
+    const status = update.my_chat_member.new_chat_member?.status;
+    if (status === "kicked" || status === "left") {
+      await env.BOT_KV.delete(`sub:${update.my_chat_member.chat.id}`);
+    }
+    return;
+  }
+  if (update.message) return onMessage(update.message, env);
+}
+
+async function onButton(query, env) {
+  const chatId = query.message?.chat?.id;
+  const queue = (query.data || "").startsWith("q:") ? query.data.slice(2) : null;
+  if (chatId === undefined || !QUEUES.includes(queue)) {
+    await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
+    return;
+  }
+  try {
+    await setSub(env, chatId, queue);
+  } catch (err) {
+    console.error("KV put failed:", err && err.message);
+    await tg(env, "answerCallbackQuery", {
+      callback_query_id: query.id,
+      text: "Не вдалося зберегти вибір. Спробуйте пізніше.",
+      show_alert: true,
+    });
+    return;
+  }
+  await tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: `Обрано чергу ${queue}` });
+  await tg(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: query.message.message_id,
+    text: `✅ Ваша черга: ${queue}`,
+  });
+  await send(env, chatId,
+    `Готово! Надсилатиму лише зміни для черги ${queue}.\n\n${await scheduleText(env, queue)}\n\n${HELP}`);
+}
+
+async function onMessage(message, env) {
+  const chat = message.chat;
+  if (message.migrate_to_chat_id) {
+    // Група стала супергрупою й отримала новий id
+    const queue = await getSub(env, chat.id);
+    if (queue) {
+      await setSub(env, message.migrate_to_chat_id, queue);
+      await env.BOT_KV.delete(`sub:${chat.id}`);
+    }
+    return;
+  }
+  const text = (message.text || "").trim();
+  if (!text) return;
+  const [rawCommand, addressee] = text.split(/\s+/)[0].split("@");
+  const command = rawCommand.toLowerCase();
+
+  if (chat.type === "group" || chat.type === "supergroup") {
+    // У групі — лише власні команди, без відповідей на переписку сусідів
+    if (!COMMANDS.has(command)) return;
+    if (addressee) {
+      botUsername = botUsername || (await tg(env, "getMe", {})).result?.username;
+      if (botUsername && addressee.toLowerCase() !== botUsername.toLowerCase()) return;
+    }
+  }
+
+  if (command === "/start") {
+    return send(env, chat.id,
+      "Привіт! Я повідомляю про графік відключень світла на Волині " +
+      "і зміни в ньому — лише для вашої черги.\n\nОберіть свою чергу:", KEYBOARD);
+  }
+  if (command === "/cherga" || command === "/queue") {
+    return send(env, chat.id, "Оберіть свою чергу:", KEYBOARD);
+  }
+  const queue = await getSub(env, chat.id);
+  if (command === "/stop") {
+    if (queue) await env.BOT_KV.delete(`sub:${chat.id}`);
+    return send(env, chat.id, queue
+      ? "Вас відписано. Повернутися: /start"
+      : "Ви й так не підписані. Підписатися: /start");
+  }
+  if (command === "/now" || command === "/status") {
+    return queue
+      ? send(env, chat.id, `Ваша черга: ${queue}\n\n${await scheduleText(env, queue)}`)
+      : send(env, chat.id, "Ви ще не обрали чергу:", KEYBOARD);
+  }
+  return send(env, chat.id, (queue ? `Ваша черга: ${queue}\n\n` : "") + HELP, queue ? null : KEYBOARD);
+}
+
+// ---------- графік ----------
+
+function offRanges(row) {
+  const time = (slot) => `${String(slot >> 1).padStart(2, "0")}:${slot % 2 ? "30" : "00"}`;
+  const ranges = [];
+  for (let slot = 0; slot < row.length; ) {
+    if (row[slot] !== "1") { slot++; continue; }
+    let end = slot;
+    while (end < row.length && row[end] === "1") end++;
+    ranges.push(`${time(slot)}–${time(end)}`);
+    slot = end;
+  }
+  return ranges;
+}
+
+async function scheduleText(env, queue) {
+  const options = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
+  return [[TODAY, "Сьогодні", "немає даних"], [TOMORROW, "Завтра", "графіка ще немає"]]
+    .map(([key, name, empty]) => {
+      const row = options[key]?.grid?.[queue];
+      if (!row) return `${name}: ${empty}`;
+      const hours = offRanges(row);
+      return `${name}: ` + (hours.length ? `без світла ${hours.join(", ")}` : "відключень немає ✅");
+    })
+    .join("\n");
+}
+
+async function checkSchedule(event, env) {
+  let needRun;
+  try {
+    const known = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
+    const stamps = await Promise.all([TODAY, TOMORROW].map(async (key) => {
+      const response = await fetch(SCHEDULE_API + key, { headers: { Accept: "application/ld+json" } });
+      if (!response.ok) throw new Error(`schedule API ${response.status}`);
+      const item = (await response.json())["hydra:member"]?.[0];
+      const live = item?.value ? `${item.value}|${item.date}` : "";
+      const saved = known[key]?.value ? `${known[key].value}|${known[key].date}` : "";
+      return live !== saved;
+    }));
+    needRun = stamps.some(Boolean);
+  } catch (err) {
+    // Не змогли перевірити самі — раз на 15 хв доручаємо це GitHub
+    console.error("schedule check failed:", err && err.message);
+    needRun = new Date(event.scheduledTime).getUTCMinutes() % 15 === 0;
+  }
+  if (!needRun) return;
+
+  const response = await fetch(
+    `https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW}/dispatches`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "volyn-outage-bot",
+      },
+      body: JSON.stringify({ ref: GITHUB_BRANCH }),
+    }
+  );
+  if (!response.ok) throw new Error(`GitHub dispatch failed: ${response.status}`);
+  console.log("GitHub Actions started");
+}
+
+async function webhookSecret(key) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`telegram:${key}`));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}

@@ -56,10 +56,15 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           # Ключ шифрування списку підписників. Без нього вибір черги вимкнено.
           SUBSCRIBERS_KEY: ${{ secrets.SUBSCRIBERS_KEY }}
+          # Миттєві відповіді через Cloudflare (cloudflare/README.md). Необов'язково.
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_KEY: ${{ secrets.WORKER_KEY }}
           SEND_IMAGE: ${{ vars.SEND_IMAGE || '1' }}
         run: python check.py
 
       - name: Зберегти стан у репозиторій
+        # Навіть після помилки: інакше вже надіслане власнику прийшло б удруге
+        if: ${{ !cancelled() }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

@@ -49,11 +49,16 @@ def process_updates(
     на свої команди (/start, /cherga, /now, /stop або /start@імʼя_бота) і
     ігнорує звичайну переписку та команди інших ботів.
     """
-    ok, updates, _ = call(token, "getUpdates", {
+    request = {
         "offset": state.get("tg_offset"),
         "timeout": 0,
         "allowed_updates": ["message", "callback_query"],
-    })
+    }
+    ok, updates, code = call(token, "getUpdates", request)
+    if code == 409 and state.pop("webhook", None):
+        # Cloudflare вимкнули (прибрали WORKER_URL) — повертаємо відповіді сюди
+        call(token, "deleteWebhook")
+        ok, updates, code = call(token, "getUpdates", request)
     if not ok or not updates:
         return 0
 

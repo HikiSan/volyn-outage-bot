@@ -28,6 +28,7 @@ from bot_commands import process_updates
 from gpv_parser import changed_groups, format_diff, format_schedule, off_ranges, parse_image
 from subscribers import Subscribers
 from tg import call
+from worker_client import WorkerError, WorkerSubscribers
 
 # Щоб емодзі в повідомленнях не ламали консоль на Windows (cp1251)
 try:
@@ -306,10 +307,14 @@ def main() -> int:
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
     try:
-        subs = Subscribers()
+        local_subs = Subscribers()
     except RuntimeError as exc:
         print(f"::error::{exc}")
         return 1
+    # Якщо налаштовано Cloudflare — підписники й команди там, інакше все тут
+    worker = WorkerSubscribers()
+    subs = worker if worker.enabled else local_subs
+    failed = False
     if not subs.enabled:
         print("::warning::Секрет SUBSCRIBERS_KEY не задано — вибір черги вимкнено, працює лише TELEGRAM_CHAT_ID.")
 
@@ -328,6 +333,7 @@ def main() -> int:
     state = load_state()
     options = state["options"]
     first_run = not options
+    owner_done = state.setdefault("owner_done", {})
     fetched_any = False
     sent_any = False
 
@@ -375,19 +381,39 @@ def main() -> int:
         else:
             # Спершу власник: якщо Telegram недоступний, нікому не надсилаємо й
             # повторимо наступного разу (без дублів для підписників)
-            delivered = send_owner(token, chat_id, label, current, text, with_image) if chat_id else True
+            stamp = f"{current['value']}|{current['date']}"
+            delivered = (not chat_id or owner_done.get(key) == stamp
+                         or send_owner(token, chat_id, label, current, text, with_image))
             if delivered and subs.enabled:
-                send_subscribers(token, subs, chat_id, label, current, old_grid)
+                owner_done[key] = stamp  # при повторі власнику вдруге не шлемо
+                try:
+                    if worker.enabled:
+                        worker.load()
+                    send_subscribers(token, subs, chat_id, label, current, old_grid)
+                except WorkerError as exc:
+                    print(f"::error::{exc}")
+                    delivered, failed = False, True
             sent_any = sent_any or delivered
 
         if delivered:
             options[key] = current
+            owner_done.pop(key, None)
         else:
             # Стан не оновлюємо — наступний запуск спробує надіслати ще раз
             print(f"::warning::{label}: не надіслано, повторимо наступного разу")
 
     # Команди й кнопки — після розсилки, щоб /now показував свіжий графік
-    if not dry_run and subs.enabled:
+    if not dry_run and worker.enabled:
+        try:
+            worker.sync(options)
+            moved = worker.import_from(local_subs)
+            if moved:
+                print(f"Перенесено підписників у Cloudflare: {moved}")
+            worker.ensure_webhook(token, state)
+        except WorkerError as exc:
+            print(f"::error::{exc}")
+            failed = True
+    elif not dry_run and subs.enabled:
         handled = process_updates(
             token, state, subs, lambda q: queue_schedule_text(options, q), FOOTER,
             bot_username=bot_username,
@@ -395,16 +421,21 @@ def main() -> int:
         if handled:
             print(f"Оброблено повідомлень від користувачів: {handled}")
 
+    if not owner_done:
+        del state["owner_done"]
     save_state(state)
-    if subs.save():
-        print("Список підписників оновлено")
+    try:
+        if subs.save():
+            print("Список підписників оновлено")
+    except WorkerError as exc:
+        print(f"::warning::{exc}")
 
     if not fetched_any:
         print("::error::Не вдалося отримати жодних даних з API сайту")
         return 1
     if not sent_any:
         print("Нових повідомлень немає.")
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
