@@ -19,5 +19,11 @@
       }
     }
   },
-  "webhook": "5a5ee23c69365a0d"
+  "webhook": "5a5ee23c69365a0d",
+  "unread": {
+    "pw_gpv_image_today": {
+      "stamp": "/media/2026/12/6b20dd071ee05_GPV.png|2026-12-15T08:08:07+00:00",
+      "count": 1
+    }
+  }
 }
