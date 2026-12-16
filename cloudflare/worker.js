@@ -91,7 +91,7 @@ const INFO_TEXT =
   "вимкнути можна в «⚙️ Мої адреси» (для кожної адреси окремо). " +
   "Уночі (23:00–07:00) повідомлення приходять без звуку, щоб не будити.\n\n" +
   "📢 Для групи чи каналу міста: «➕ Додати адресу» → область → «Уся область» — загальний графік і всі зміни без вибору черги.\n" +
-  "🙈 Кнопки внизу можна згорнути значком ⌨️ біля поля вводу або сховати зовсім («🙈 Сховати кнопки»); повернути — /menu.\n\n" +
+  "⌨️ Кнопки внизу можна згорнути значком праворуч від поля вводу й так само розгорнути.\n\n" +
   `🌐 Графіки на сайтах:\nВолиньобленерго: ${PAGE_URL}\nРівнеобленерго: ${RIVNE_PAGE}\nПрикарпаттяобленерго: https://svitlo.oe.if.ua\n\n` +
   "🔎 Свою чергу можна дізнатися за адресою на сайті обленерго або з квитанції.\n\n" +
   "Проєкт некомерційний. Питання чи пропозиція — кнопка «✉️ Написати розробнику» нижче.";
@@ -112,7 +112,7 @@ const WELCOME =
 
 // Опис бота в Telegram: description — у порожньому чаті до «Почати» («Що вміє цей бот?»),
 // short_description — у профілі бота. Worker виставляє їх сам, коли змінюється PROFILE_MARK.
-const PROFILE_MARK = "2026-12-16if";
+const PROFILE_MARK = "2026-12-16nomenu";
 const BOT_DESCRIPTION =
   "👋 Графіки відключень світла для Волинської, Рівненської та Івано-Франківської областей — лише для ваших черг.\n\n" +
   "📊 Графік вашої черги картинкою й текстом\n" +
@@ -127,16 +127,8 @@ async function syncProfile(env) {
   if ((await env.BOT_KV.get("profile")) === PROFILE_MARK) return;
   const long = await tg(env, "setMyDescription", { description: BOT_DESCRIPTION });
   const short = await tg(env, "setMyShortDescription", { short_description: BOT_SHORT });
-  // Кнопка «Меню» біля поля вводу: через неї можна повернути сховані кнопки
-  const commands = await tg(env, "setMyCommands", { commands: [
-    { command: "now", description: "📊 Мій графік" },
-    { command: "all", description: "🗓 Загальний графік області" },
-    { command: "add", description: "➕ Додати адресу" },
-    { command: "adresy", description: "⚙️ Мої адреси" },
-    { command: "menu", description: "⌨️ Показати кнопки" },
-    { command: "hide", description: "🙈 Сховати кнопки" },
-    { command: "info", description: "ℹ️ Інфо" },
-  ] });
+  // Без кнопки «Меню» біля поля вводу: список команд прибираємо (кнопки бота згортаються значком праворуч)
+  const commands = await tg(env, "deleteMyCommands", {});
   if (long.ok && short.ok && commands.ok) await env.BOT_KV.put("profile", PROFILE_MARK);
 }
 
@@ -185,10 +177,10 @@ const BUTTON_COMMANDS = new Map([
 ]);
 
 // Кнопки внизу екрана; у групі — під повідомленням, бо звичайного тексту бот там не бачить
-// is_persistent: false — кнопки можна згорнути значком ⌨️ біля поля вводу; «🙈 Сховати кнопки» прибирає їх зовсім
+// is_persistent: false — кнопки можна згорнути значком праворуч від поля вводу; /hide прибирає їх зовсім, /menu повертає
 function menuFor(chatId, hidden = false) {
   if (hidden) return undefined; // людина сховала кнопки — не повертаємо їх, доки не попросить (/menu)
-  const rows = [[NOW, ALL], [ADD, PLACES], [INFO, HIDE], ...(isAdmin(chatId) ? [[DEV]] : [])];
+  const rows = [[NOW, ALL], [ADD, PLACES], [INFO], ...(isAdmin(chatId) ? [[DEV]] : [])];
   return Number(chatId) < 0
     ? { inline_keyboard: rows.map((row) => row.map(([text, action]) => ({ text, callback_data: `a:${action}` }))) }
     : { keyboard: rows.map((row) => row.map(([text]) => ({ text }))), resize_keyboard: true, is_persistent: false };
@@ -1419,7 +1411,7 @@ async function onMessage(message, env) {
   }
   if (command === "/hide") {
     await setHidden(env, chat.id, true);
-    return send(env, chat.id, "🙈 Кнопки сховано. Повернути — команда /menu (або кнопка «Меню» біля поля вводу).",
+    return send(env, chat.id, "🙈 Кнопки сховано. Повернути — команда /menu.",
       Number(chat.id) < 0 ? undefined : { remove_keyboard: true });
   }
   if (command === "/menu") {
