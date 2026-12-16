@@ -5,14 +5,29 @@ from __future__ import annotations
 import json
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import requests
+
+try:
+    from zoneinfo import ZoneInfo
+    KYIV = ZoneInfo("Europe/Kyiv")
+except Exception:  # немає бази часових поясів — приблизно, без переходу на літній час
+    KYIV = timezone(timedelta(hours=2))
 
 TELEGRAM_API = "https://api.telegram.org/bot"
 # Telegram дозволяє близько 30 повідомлень на секунду загалом — тримаємо запас
 RATE = 25
 SENDING = {"sendMessage", "sendPhoto", "sendMediaGroup"}
 NETWORK_DELAYS = (3, 10, 20)  # паузи перед повтором, якщо з'єднання з Telegram не вдалося, с
+# Нічна тиша: з 23:00 до 07:00 за Києвом усе надсилаємо без звуку (розсилка о 06:00, зміни вночі).
+# GitHub відповідей на дії людей не надсилає — лише розсилки, тож без звуку вночі — усе.
+QUIET_FROM, QUIET_TO = 23, 7
+
+
+def quiet_now(now: datetime | None = None) -> bool:
+    hour = (now or datetime.now(KYIV)).astimezone(KYIV).hour
+    return hour >= QUIET_FROM or hour < QUIET_TO
 
 _local = threading.local()
 _lock = threading.Lock()
@@ -57,6 +72,8 @@ def call(token: str, method: str, data: dict | None = None, timeout: int = 40,
     if method in SENDING:
         media = (data or {}).get("media")
         _throttle(len(media) if isinstance(media, list) else 1)
+        if quiet_now() and "disable_notification" not in payload:
+            payload["disable_notification"] = "true"  # уночі — без звуку
 
     delays = iter(NETWORK_DELAYS)
     asked_to_wait = False

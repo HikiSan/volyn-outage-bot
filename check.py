@@ -214,11 +214,42 @@ def unchanged(previous: dict | None, current: dict) -> bool:
     )
 
 
-def is_new_day(previous: dict | None, current: dict) -> bool:
-    """Чи опубліковано графік уже в інший (київський) день, ніж попередній."""
+def target_day(item: dict | None, key: str) -> date | None:
+    """
+    На який день графік. Зберігається в самому записі ("day"), бо опівночі сайт переносить
+    учорашню картинку «на завтра» в «на сьогодні» — за часом завантаження її день не визначити.
+    Записи без "day" (стара версія): «на завтра» — день після завантаження, «на сьогодні» — день завантаження.
+    """
+    if not item:
+        return None
+    if item.get("day"):
+        try:
+            return date.fromisoformat(item["day"])
+        except ValueError:
+            pass
+    uploaded = item_day(item)
+    if uploaded is None:
+        return None
+    return uploaded + timedelta(days=1) if key == TOMORROW else uploaded
+
+
+def assign_day(key: str, current: dict, options: dict) -> None:
+    """Визначає current["day"] один раз — коли картинка вперше з'являється на сайті."""
+    for known_key in (key, TOMORROW, TODAY):
+        known = options.get(known_key)
+        if known and known.get("value") == current.get("value") and target_day(known, known_key):
+            current["day"] = target_day(known, known_key).isoformat()  # та сама картинка — той самий день
+            return
+    day = target_day(current, key)
+    if day:
+        current["day"] = day.isoformat()
+
+
+def is_new_day(previous: dict | None, current: dict, key: str = TODAY) -> bool:
+    """Чи цей графік уже на інший день, ніж попередній (тоді «Було / Стало» не буває)."""
     if not previous:
         return True
-    old, new = item_day(previous), item_day(current)
+    old, new = target_day(previous, key), target_day(current, key)
     return old is None or new is None or old != new
 
 
@@ -231,16 +262,16 @@ def pick_baseline(key: str, current: dict, options: dict) -> tuple[dict | None, 
     if key == TODAY:
         tomorrow = options.get(TOMORROW)
         if tomorrow and tomorrow.get("value") and (
-            is_new_day(previous, current)
+            target_day(current, TODAY) == target_day(tomorrow, TOMORROW) != target_day(previous, TODAY)
             or (current.get("grid") and current.get("grid") == tomorrow.get("grid"))
         ):
             # Настав новий день: учорашній «завтрашній» графік став «сьогоднішнім»
             return tomorrow, True
-        if is_new_day(previous, current):
+        if is_new_day(previous, current, TODAY):
             return None, False
         return previous, False
-    # «На завтра»: якщо опубліковано в інший день — це вже графік на новий день
-    if is_new_day(previous, current):
+    # «На завтра»: якщо це вже графік на інший день — порівнювати нема з чим
+    if is_new_day(previous, current, TOMORROW):
         return None, False
     return previous, False
 
@@ -317,15 +348,15 @@ def due_digest(state: dict, now: datetime) -> tuple[str, str] | None:
 
 def digest_source(options: dict, key: str, today: date) -> dict | None:
     """Розпізнаний графік саме на потрібний день; застарілий не повертаємо."""
-    def published(option_key: str, day: date) -> dict | None:
+    def for_day(option_key: str, day: date) -> dict | None:
         item = options.get(option_key)
-        fresh = item and item.get("grid") and item_day(item) == day
+        fresh = item and item.get("grid") and target_day(item, option_key) == day
         return item if fresh else None
 
     if key == TOMORROW:
-        return published(TOMORROW, today)
+        return for_day(TOMORROW, today + timedelta(days=1))
     # Сайт міг ще не оновити «сьогодні» — тоді це вчорашній «завтрашній» графік
-    return published(TODAY, today) or published(TOMORROW, today - timedelta(days=1))
+    return for_day(TODAY, today) or for_day(TOMORROW, today)
 
 
 def group_places(places: list[tuple[str, str]]) -> dict[str, list[str]]:
@@ -585,10 +616,9 @@ def card_days(options: dict, today: date) -> dict[str, dict[str, str]]:
     days = {}
     for key in (TOMORROW, TODAY):  # «сьогодні» важливіше за вчорашній «завтра»
         item = options.get(key) or {}
-        published = item_day(item)
-        if not item.get("grid") or not published:
+        day = target_day(item, key)
+        if not item.get("grid") or not day:
             continue
-        day = published + timedelta(days=1 if key == TOMORROW else 0)
         if today <= day <= today + timedelta(days=1):
             days[day.isoformat()] = item["grid"]
     return days
@@ -742,7 +772,9 @@ def main() -> int:
             continue
 
         previous = options.get(key)
+        assign_day(key, current, options)
         if unchanged(previous, current):
+            previous.setdefault("day", current.get("day"))  # стан зі старої версії
             if not previous.get("grid"):
                 # Стан без розпізнаних годин (збій завантаження) — доповнюємо,
                 # інакше «Мій графік» показував би «немає даних»
