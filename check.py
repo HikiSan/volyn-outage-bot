@@ -52,7 +52,9 @@ TRACKED = {
     TOMORROW: "Графік на завтра",
 }
 
-REGIONS = {"": "Волинська обл.", rivne.PREFIX: "Рівненська обл."}  # префікс черги → область
+IF_PREFIX = "i"  # Івано-Франківська обл. (бета): дані збирає Cloudflare, тут — лише картинки
+IF_QUEUES = [f"{IF_PREFIX}{n}.{h}" for n in range(1, 7) for h in (1, 2)]
+REGIONS = {"": "Волинська обл.", rivne.PREFIX: "Рівненська обл.", IF_PREFIX: "Івано-Франківська обл."}  # префікс → область
 
 STATE_FILE = Path(__file__).with_name("state.json")
 SEND_IMAGE = os.getenv("SEND_IMAGE", "1").strip() not in ("0", "false", "False", "no")
@@ -86,12 +88,12 @@ except Exception:
 
 
 def region_of(queue: str) -> str:
-    return rivne.PREFIX if queue.startswith(rivne.PREFIX) else ""
+    return next((prefix for prefix in (rivne.PREFIX, IF_PREFIX) if queue.startswith(prefix)), "")
 
 
 def bare(queue: str) -> str:
     """Номер черги без області: "r1.1" → "1.1"."""
-    return queue.removeprefix(rivne.PREFIX)
+    return queue.removeprefix(region_of(queue))
 
 
 def title_of(queue: str) -> str:
@@ -624,8 +626,8 @@ def card_days(options: dict, today: date) -> dict[str, dict[str, str]]:
     return days
 
 
-def overview_row(grid: dict) -> str:
-    return "".join(grid[queue] for queue in rivne.QUEUES)
+def overview_row(grid: dict, queues: list[str] = rivne.QUEUES) -> str:
+    return "".join(grid[queue] for queue in queues)
 
 
 def update_rivne(token: str, cf: Cloudflare, state: dict, dry_run: bool) -> tuple[bool, bool]:
@@ -695,6 +697,14 @@ def upload_cards(cf: Cloudflare, state: dict, options: dict, rivne_state: dict |
     for day_iso, grid in (rivne_state or {}).get("days", {}).items():
         jobs.append((day_iso, {**grid, rivne.PREFIX: overview_row(grid)}))  # "r" — усі черги разом
     try:
+        frankivsk = cf.frankivsk().get("days", {})  # бета: дані збирає Cloudflare
+    except WorkerError as exc:
+        print(f"::warning::Франківськ: {exc}")
+        frankivsk = {}
+    for day_iso, grid in frankivsk.items():
+        if day_iso >= today.isoformat() and all(len(grid.get(q, "")) == 48 for q in IF_QUEUES):
+            jobs.append((day_iso, {**grid, IF_PREFIX: overview_row(grid, IF_QUEUES)}))  # "i" — усі черги разом
+    try:
         for day_iso, grid in jobs:
             day = date.fromisoformat(day_iso)
             weekday = f"{WEEKDAYS[day.weekday()]}, {day:%d.%m.%Y}"
@@ -706,7 +716,7 @@ def upload_cards(cf: Cloudflare, state: dict, options: dict, rivne_state: dict |
                 if len(row) not in (48, 576) or done.get(name) == mark:
                     continue
                 png = (draw_overview([row[i:i + 48] for i in range(0, 576, 48)], f"{region} — усі черги", weekday)
-                       if queue == rivne.PREFIX else draw_card(bare(queue), row, title))
+                       if queue in (rivne.PREFIX, IF_PREFIX) else draw_card(bare(queue), row, title))
                 cf.upload_card(day_iso, queue, row, png)
                 done[name] = mark
                 uploaded += 1

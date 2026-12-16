@@ -105,6 +105,10 @@ class Cloudflare:
         """Сторінка Рівнеобленерго через Cloudflare — якщо з GitHub сайт не відкрився."""
         return str(self._request("GET", "/api/rivne").get("html", ""))
 
+    def frankivsk(self) -> dict:
+        """Дані Франківська (бета), які збирає Cloudflare: {"days": {"2026-12-16": {"i1.1": "0101…"}}, "updated": …}."""
+        return self._request("GET", "/api/frankivsk")
+
     def upload_card(self, day: str, queue: str, row: str, png: bytes) -> None:
         """Картинка черги на день — Cloudflare надсилає її, коли людина обирає чергу."""
         try:
