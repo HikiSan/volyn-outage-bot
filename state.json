@@ -48,7 +48,8 @@
     "2026-12-16:r6.2": "6ed88885a8de"
   },
   "digest": {
-    "evening": "2026-12-15"
+    "evening": "2026-12-15",
+    "morning": "2026-12-16"
   },
   "rivne": {
     "mark": "fb7839ee1bbe135d",
