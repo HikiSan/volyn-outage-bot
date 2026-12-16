@@ -29,7 +29,7 @@ const TOMORROW = "pw_gpv_image_tomorrow";
 
 const RIVNE_PAGE = "https://www.roe.vsei.ua/disconnections";
 const RIVNE_EVERY = 3; // хв: сторінка Рівного велика, тож дивимося її рідше, ніж Волинь
-const VERSION = "Волинь і Рівне (обл.), нагадування за 15 хв (нічні — о 22:45 і 07:00, вимкнення для кожної адреси), /stats, привітання, зворотний зв'язок, режим розробника, Франківськ 🧪 (адміни), вночі без звуку, день графіка з check.py, оптимізовано, пасхалки файлом";
+const VERSION = "Волинь і Рівне (обл.), нагадування за 15 хв (нічні — о 22:45 і 07:00, вимкнення для кожної адреси), /stats, привітання, зворотний зв'язок, режим розробника, Франківськ 🧪 (адміни), вночі без звуку, день графіка з check.py, картинки Франківська, оптимізовано, пасхалки файлом";
 
 const NUMBERS = [1, 2, 3, 4, 5, 6].flatMap((n) => [`${n}.1`, `${n}.2`]);
 // Області: код для кнопок → назва, префікс черги, підказка, де дізнатися чергу
@@ -290,6 +290,8 @@ async function frankivskTick(event, env) {
   }
   await env.BOT_KV.put("frankivsk", JSON.stringify(next));
   if (known) await frankivskChanged(env, known, next);
+  // Картинки (загальний графік і черги) малює GitHub — він забере дані через /api/frankivsk
+  await startGitHub(env).catch((err) => console.error("frankivsk cards dispatch failed:", err && err.message));
 }
 
 // Зміни: підписникам (адмінам) — «Було / Стало» по їхніх чергах; у режимі розробника — усі черги
@@ -389,6 +391,11 @@ async function api(path, request, env) {
     const subs = Object.fromEntries(Object.entries(places).map(([id, list]) => [id, list[0][0]]));
     return Response.json({ subs, places });
   }
+  if (path === "/api/frankivsk" && request.method === "GET") {
+    // Дані Франківська для GitHub — щоб намалював картинки (самі розсилки робить Worker)
+    const data = JSON.parse((await env.BOT_KV.get("frankivsk")) || "{}");
+    return Response.json({ days: data.days || {}, updated: data.updated || "" });
+  }
   if (path === "/api/rivne" && request.method === "GET") {
     // Запасний шлях для GitHub, якщо звідти сайт Рівного не відкриється
     try {
@@ -400,13 +407,13 @@ async function api(path, request, env) {
   if (request.method !== "POST") return new Response("not found", { status: 404 });
 
   if (path === "/api/card") {
-    // Картинка черги на день ("r" — усі черги Рівного разом); сама зникне через 3 доби
+    // Картинка черги на день ("r"/"i" — усі черги Рівного/Франківська разом); сама зникне через 3 доби
     const params = new URL(request.url).searchParams;
     const day = params.get("day") || "";
     const queue = params.get("q") || "";
     const row = params.get("row") || "";
     const png = await request.arrayBuffer();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !(queue === "r" ? /^[01]{576}$/.test(row) : QUEUES.includes(queue) && /^[01]{48}$/.test(row))
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !(queue === "r" || queue === "i" ? /^[01]{576}$/.test(row) : QUEUES.includes(queue) && /^[01]{48}$/.test(row))
         || png.byteLength < 8 || png.byteLength > 5_000_000) {
       return new Response("bad card", { status: 400 });
     }
@@ -1306,17 +1313,21 @@ const allHours = (grid, prefix) => NUMBERS.map((n) => {
 });
 
 // Загальний графік Рівного: на сайті таблиця, тож картинку малює GitHub
-async function sendGeneralRivne(env, chatId, options, keyboard) {
+const sendGeneralRivne = (env, chatId, options, keyboard) =>
+  sendGeneralDays(env, chatId, "r", options.rivne, "Рівненська область", keyboard);
+
+// Загальний графік області з даними по днях (Рівне, Франківськ): картинка від GitHub + години текстом
+async function sendGeneralDays(env, chatId, code, data, area, keyboard, footer = "") {
   const days = [];
-  for (const [offset, title] of [[0, "☀️ Рівненська область, графік на сьогодні"], [1, "🌙 Рівненська область, графік на завтра"]]) {
-    const grid = options.rivne?.days?.[kyivDate(offset)];
+  for (const [offset, title] of [[0, `☀️ ${area}, графік на сьогодні`], [1, `🌙 ${area}, графік на завтра`]]) {
+    const grid = data?.days?.[kyivDate(offset)];
     if (!grid) continue;
-    const { value, metadata } = await env.BOT_KV.getWithMetadata(`card:${kyivDate(offset)}:r`, "arrayBuffer");
-    const fresh = value && metadata?.row === NUMBERS.map((n) => grid[`r${n}`]).join("");
-    days.push({ title, text: `${title}:\n${allHours(grid, "r").join("\n")}`, png: fresh ? value : null });
+    const { value, metadata } = await env.BOT_KV.getWithMetadata(`card:${kyivDate(offset)}:${code}`, "arrayBuffer");
+    const fresh = value && metadata?.row === NUMBERS.map((n) => grid[`${code}${n}`]).join("");
+    days.push({ title, text: `${title}:\n${allHours(grid, code).join("\n")}`, png: fresh ? value : null });
   }
-  if (!days.length) return send(env, chatId, "Графіка Рівненської області поки немає.", keyboard);
-  const text = days.map((day) => day.text).join("\n\n");
+  if (!days.length) return send(env, chatId, `Графіка (${area}) поки немає.`, keyboard);
+  const text = days.map((day) => day.text).join("\n\n") + footer;
   const pictures = days.filter((day) => day.png);
   if (days.length === 1 && pictures.length === 1 && text.length <= 1000) {
     const sent = await tgForm(env, "sendPhoto", { chat_id: String(chatId), caption: text, reply_markup: keyboard },
@@ -1338,11 +1349,8 @@ async function sendGeneral(env, chatId, region, keyboard) {
   const options = await loadOptions(env);
   if (region === "r") return sendGeneralRivne(env, chatId, options, keyboard);
   if (region === "i") {
-    const parts = [[0, "☀️ Івано-Франківська область, графік на сьогодні"], [1, "🌙 Івано-Франківська область, графік на завтра"]]
-      .map(([offset, title]) => [title, options.frankivsk?.days?.[kyivDate(offset)]])
-      .filter(([, grid]) => grid).map(([title, grid]) => `${title}:\n${allHours(grid, "i").join("\n")}`);
-    return send(env, chatId, parts.length ? `${parts.join("\n\n")}\n\n🧪 Бета · оновлено ${options.frankivsk.updated}`
-      : "Графіка Івано-Франківської області поки немає.", keyboard);
+    return sendGeneralDays(env, chatId, "i", options.frankivsk, "Івано-Франківська область", keyboard,
+      `\n\n🧪 Бета · оновлено ${options.frankivsk?.updated || "—"}`);
   }
   const days = [[TODAY, "☀️ Волинська область, графік на сьогодні"], [TOMORROW, "🌙 Волинська область, графік на завтра"]]
     .filter(([key]) => options[key]?.value)
@@ -1618,8 +1626,12 @@ async function checkSchedule(event, env) {
     needRun = new Date(event.scheduledTime).getUTCMinutes() % FALLBACK_EVERY === 0;
   }
   if (!needRun && !(await rivneChanged(event, known)) && !(await digestDue(event, env))) return;
-  if (Date.now() - lastDispatch < DISPATCH_GAP) return;
+  await startGitHub(env);
+}
 
+// Запустити GitHub Actions (не частіше ніж раз на DISPATCH_GAP)
+async function startGitHub(env) {
+  if (Date.now() - lastDispatch < DISPATCH_GAP) return;
   const response = await fetch(
     `https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW}/dispatches`,
     {
