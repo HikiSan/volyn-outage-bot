@@ -52,9 +52,13 @@ TRACKED = {
     TOMORROW: "Графік на завтра",
 }
 
-IF_PREFIX = "i"  # Івано-Франківська обл. (бета): дані збирає Cloudflare, тут — лише картинки
+IF_PREFIX = "i"  # Івано-Франківська обл.: дані збирає Cloudflare, тут — розсилка змін, щоденний графік і картинки
 IF_QUEUES = [f"{IF_PREFIX}{n}.{h}" for n in range(1, 7) for h in (1, 2)]
-REGIONS = {"": "Волинська обл.", rivne.PREFIX: "Рівненська обл.", IF_PREFIX: "Івано-Франківська обл."}  # префікс → область
+TE_PREFIX = "t"  # Тернопільська обл. (бета): так само
+TE_QUEUES = [f"{TE_PREFIX}{n}.{h}" for n in range(1, 7) for h in (1, 2)]
+BETA = {IF_PREFIX: IF_QUEUES, TE_PREFIX: TE_QUEUES}  # префікс → черги; дані — у Cloudflare
+REGIONS = {"": "Волинська обл.", rivne.PREFIX: "Рівненська обл.", IF_PREFIX: "Івано-Франківська обл.",
+           TE_PREFIX: "Тернопільська обл."}  # префікс черги → область
 
 STATE_FILE = Path(__file__).with_name("state.json")
 SEND_IMAGE = os.getenv("SEND_IMAGE", "1").strip() not in ("0", "false", "False", "no")
@@ -88,7 +92,7 @@ except Exception:
 
 
 def region_of(queue: str) -> str:
-    return next((prefix for prefix in (rivne.PREFIX, IF_PREFIX) if queue.startswith(prefix)), "")
+    return next((prefix for prefix in (rivne.PREFIX, IF_PREFIX, TE_PREFIX) if queue.startswith(prefix)), "")
 
 
 def bare(queue: str) -> str:
@@ -96,8 +100,62 @@ def bare(queue: str) -> str:
     return queue.removeprefix(region_of(queue))
 
 
+def is_whole(queue: str) -> bool:
+    """«Уся область» ("*", "r*", "i*"): загальний графік і всі зміни області — для груп міст."""
+    return queue.endswith("*")
+
+
 def title_of(queue: str) -> str:
-    return f"{bare(queue)} ({REGIONS[region_of(queue)]})"
+    return f"усі черги ({REGIONS[region_of(queue)]})" if is_whole(queue) else f"{bare(queue)} ({REGIONS[region_of(queue)]})"
+
+
+def what_of(queue: str, capital: bool = False) -> str:
+    """«черга 1.1 (Волинська обл.)» або «Волинська обл., усі черги»."""
+    if is_whole(queue):
+        return f"{REGIONS[region_of(queue)]}, усі черги"
+    return f"{'Черга' if capital else 'черга'} {title_of(queue)}"
+
+
+def region_queues(prefix: str) -> list[str]:
+    return [f"{prefix}{n}.{h}" for n in range(1, 7) for h in (1, 2)]
+
+
+def hours_text(row: str) -> str:
+    hours = off_ranges(row or "")
+    return ", ".join(hours) if hours else "без відключень"
+
+
+def region_message(label: str, current: dict, old_grid: dict | None, prefix: str) -> str | None:
+    """Повідомлення для «усієї області»: що змінилося в будь-якій черзі; None — змін немає."""
+    grid = current["grid"]
+    queues = [q for q in region_queues(prefix) if q in grid]
+    if not queues:
+        return None
+    region = REGIONS[prefix]
+    if old_grid is None:
+        lines = "\n".join(f"• {bare(q)}: {hours_text(grid[q])}" for q in queues)
+        return f"🆕 {label} — {region}, усі черги:\n{lines}"
+    changed = [q for q in queues if old_grid.get(q) != grid[q]]
+    if not changed:
+        return None
+    lines = "\n".join(f"• {bare(q)}: {hours_text(old_grid[q])} → {hours_text(grid[q])}" if old_grid.get(q) is not None
+                      else f"• {bare(q)}: {hours_text(grid[q])} (опубліковано)" for q in changed)
+    return f"🔔 {label} — {region}: зміни в графіку!\n\nБуло → стало:\n{lines}"
+
+
+def make_overview(key: str, current: dict, prefix: str, day: date | None = None) -> dict:
+    """Загальна картинка всіх 12 черг області; порожній словник — надсилаємо лише текст."""
+    grid = current.get("grid") or {}
+    rows = [grid.get(q, "") for q in region_queues(prefix)]
+    if not SEND_IMAGE or any(len(row) != 48 for row in rows):
+        return {}
+    if day is None:
+        day = now_kyiv().date() + timedelta(days=1 if key == TOMORROW else 0)
+    try:
+        return {"png": draw_overview(rows, f"{REGIONS[prefix]} — усі черги", f"{TRACKED[key]}, {day:%d.%m.%Y}")}
+    except Exception as exc:
+        print(f"::warning::Загальну картинку не намальовано, надсилаємо текст: {exc}")
+        return {}
 
 
 def load_state() -> dict:
@@ -326,7 +384,8 @@ def queue_message(label: str, current: dict, old_grid: dict | None, queue: str) 
     new_grid = current["grid"]
     hours = off_ranges(new_grid.get(queue, ""))
     now_line = ("без світла: " + ", ".join(hours)) if hours else "відключень немає ✅"
-    if old_grid is None:
+    if old_grid is None or old_grid.get(queue) is None:
+        # Немає з чим порівнювати (графік щойно опубліковано, або ця черга з'явилася пізніше за інші)
         return f"🆕 {label}, черга {title_of(queue)}:\n{now_line}"
     if old_grid.get(queue) == new_grid.get(queue):
         return None
@@ -532,6 +591,13 @@ def send_subscribers(token: str, cf: Cloudflare, key: str, current: dict, old_gr
     texts = {queue: text for queue in sorted(queues)
              if (text := queue_message(TRACKED[key], current, old_grid, queue))}
     cards = {queue: make_card(key, current, queue) for queue in texts}
+    # «Уся область»: область цієї розсилки — за чергами в графіку
+    prefix = region_of(next(iter(current["grid"]), ""))
+    whole = prefix + "*"
+    if any(queue == whole for places in people.values() for queue, _ in places):
+        if text := region_message(TRACKED[key], current, old_grid, prefix):
+            texts[whole] = text
+            cards[whole] = make_overview(key, current, prefix)
     times = times_line(current)
 
     def deliver(chat_id: str, places: list) -> tuple[int, bool]:
@@ -554,7 +620,7 @@ def send_subscribers(token: str, cf: Cloudflare, key: str, current: dict, old_gr
 
 
 def send_digest(token: str, cf: Cloudflare, owner_id: str, options: dict, key: str, now: datetime,
-                rivne_state: dict | None = None) -> bool:
+                rivne_state: dict | None = None, if_state: dict | None = None) -> bool:
     """Щоденний графік: власнику без адрес — всі черги, підписникам — лише їхні адреси."""
     morning = key == TODAY
     day = now.date() if morning else now.date() + timedelta(days=1)
@@ -571,9 +637,14 @@ def send_digest(token: str, cf: Cloudflare, owner_id: str, options: dict, key: s
     people = cf.people()
     rivne_state = rivne_state or {}
     rivne_grid = rivne_state.get("days", {}).get(day.isoformat())
-    sources = {"": current, rivne.PREFIX: rivne_grid and {"grid": rivne_grid, "date": rivne_state.get("updated", "")}}
+    if_state = if_state or {}
+    if_grid = if_state.get("days", {}).get(day.isoformat())
+    sources = {region: None for region in REGIONS}  # бета-областей тут немає: їх розсилає Cloudflare
+    sources.update({"": current, rivne.PREFIX: rivne_grid and {"grid": rivne_grid, "date": rivne_state.get("updated", "")},
+                    IF_PREFIX: if_grid and {"grid": if_grid, "date": if_state.get("updated", "")}})
     queues = sorted({queue for places in people.values() for queue, _ in places})
-    cards = {queue: make_card(key, sources[region_of(queue)] or {}, queue, day) for queue in queues}
+    cards = {queue: (make_overview(key, sources[region_of(queue)] or {}, region_of(queue), day) if is_whole(queue)
+                     else make_card(key, sources[region_of(queue)] or {}, queue, day)) for queue in queues}
 
     def times_for(groups: dict) -> str:
         """Час оновлення графіка кожної області, де є адреси людини."""
@@ -587,6 +658,8 @@ def send_digest(token: str, cf: Cloudflare, owner_id: str, options: dict, key: s
         source = sources[region_of(queue)]
         if not source:
             return "графіка ще немає (очікується)"
+        if is_whole(queue):
+            return "\n".join(f"• {bare(q)}: {hours_text(source['grid'].get(q, ''))}" for q in region_queues(region_of(queue)))
         hours = off_ranges(source["grid"].get(queue, ""))
         return "без світла: " + ", ".join(hours) if hours else "відключень немає ✅"
 
@@ -598,13 +671,13 @@ def send_digest(token: str, cf: Cloudflare, owner_id: str, options: dict, key: s
         elif len(groups) == 1:
             (queue, names), = groups.items()
             text = (with_names(names, CAT_TEXT) if all_cats(names)
-                    else with_names(names, f"{title}, черга {title_of(queue)}:\n{queue_line(queue)}") + f"\n\n{times}")
+                    else with_names(names, f"{title}, {what_of(queue)}:\n{queue_line(queue)}") + f"\n\n{times}")
             ok, code = send_queue(token, chat_id, text, card_for(names, cards[queue]))
         else:
             # Кілька адрес — альбом картинок і під ним текст про кожну
-            send_album(token, chat_id, [(card_for(names, cards[queue]), names_of(names) or f"Черга {title_of(queue)}")
+            send_album(token, chat_id, [(card_for(names, cards[queue]), names_of(names) or what_of(queue, True))
                                         for queue, names in groups.items()])
-            sections = [f"{names_of(names) + ' — черга' if names_of(names) else 'Черга'} {title_of(queue)}:\n{CAT_TEXT if all_cats(names) else queue_line(queue)}"
+            sections = [f"{names_of(names) + ' — ' + what_of(queue) if names_of(names) else what_of(queue, True)}:\n{CAT_TEXT if all_cats(names) else queue_line(queue)}"
                         for queue, names in groups.items()]
             ok, code = send_queue(token, chat_id, f"{title}\n\n" + "\n\n".join(sections) + f"\n\n{times}", {})
         return int(ok), code == 403
@@ -685,6 +758,63 @@ def update_rivne(token: str, cf: Cloudflare, state: dict, dry_run: bool) -> tupl
     return sent_any, False
 
 
+def if_iso(updated: str, today: date) -> str:
+    """Час оновлення з Cloudflare ("16.12 13:40") → ISO з київським поясом; рік — найближчий до сьогодні."""
+    found = re.match(r"(\d\d)\.(\d\d)\s+(\d\d):(\d\d)", updated or "")
+    if not found:
+        return ""
+    day, month, hour, minute = map(int, found.groups())
+    year = today.year + (1 if month == 1 and today.month == 12 else -1 if month == 12 and today.month == 1 else 0)
+    try:
+        return datetime(year, month, day, hour, minute, tzinfo=KYIV_TZ).isoformat()
+    except ValueError:
+        return ""
+
+
+def update_frankivsk(token: str, cf: Cloudflare, state: dict, dry_run: bool) -> tuple[bool, bool]:
+    """Графік Франківська (його збирає Cloudflare): розіслати зміни. Повертає (чи щось надіслано, чи була помилка)."""
+    if not cf.enabled:
+        return False, False
+    try:
+        data = cf.frankivsk()
+    except WorkerError as exc:
+        print(f"::warning::Франківськ: {exc}")
+        return False, False
+    if not data.get("days"):
+        return False, False
+
+    first_run = "frankivsk" not in state
+    saved = state.setdefault("frankivsk", {"updated": "", "days": {}})
+    today = now_kyiv().date()
+    updated = if_iso(data.get("updated", ""), today)
+    tracked = {today.isoformat(): TODAY, (today + timedelta(days=1)).isoformat(): TOMORROW}
+    sent_any = changed = False
+    for day, key in tracked.items():
+        raw = data["days"].get(day) or {}
+        grid = {queue: row for queue, row in raw.items() if queue in IF_QUEUES and len(row) == 48}
+        old_grid = saved["days"].get(day)
+        if not grid:
+            saved["days"].pop(day, None)  # графік прибрали — наступна публікація прийде як нова
+            continue
+        if grid == old_grid:
+            continue
+        if not first_run and not dry_run:
+            print(f"Виявлено зміну: Франківськ, {TRACKED[key]}")
+            try:
+                cf.load()
+                sent_any = bool(send_subscribers(token, cf, key, {"grid": grid, "date": updated}, old_grid)) or sent_any
+            except WorkerError as exc:
+                print(f"::error::{exc}")
+                return sent_any, True  # стан не оновлено — наступний запуск повторить
+        saved["days"][day] = grid
+        changed = True
+    for day in [day for day in saved["days"] if day < today.isoformat()]:
+        del saved["days"][day]
+    if changed:
+        saved["updated"] = updated
+    return sent_any, False
+
+
 def upload_cards(cf: Cloudflare, state: dict, options: dict, rivne_state: dict | None = None) -> int:
     """Намалювати картинки всіх черг і передати в Cloudflare — лише ті, що змінилися."""
     today = now_kyiv().date()
@@ -696,14 +826,19 @@ def upload_cards(cf: Cloudflare, state: dict, options: dict, rivne_state: dict |
     jobs = list(card_days(options, today).items())
     for day_iso, grid in (rivne_state or {}).get("days", {}).items():
         jobs.append((day_iso, {**grid, rivne.PREFIX: overview_row(grid)}))  # "r" — усі черги разом
-    try:
-        frankivsk = cf.frankivsk().get("days", {})  # бета: дані збирає Cloudflare
-    except WorkerError as exc:
-        print(f"::warning::Франківськ: {exc}")
-        frankivsk = {}
-    for day_iso, grid in frankivsk.items():
-        if day_iso >= today.isoformat() and all(len(grid.get(q, "")) == 48 for q in IF_QUEUES):
-            jobs.append((day_iso, {**grid, IF_PREFIX: overview_row(grid, IF_QUEUES)}))  # "i" — усі черги разом
+    for prefix, queues in BETA.items():  # бета-області: дані збирає Cloudflare
+        try:
+            days = (cf.frankivsk() if prefix == IF_PREFIX else cf.ternopil()).get("days", {})
+        except WorkerError as exc:
+            print(f"::warning::{REGIONS[prefix]}: {exc}")
+            continue
+        for day_iso, grid in days.items():
+            if day_iso < today.isoformat():
+                continue
+            grid = {q: row for q, row in grid.items() if q in queues and len(row) == 48}
+            if len(grid) == len(queues):  # загальна картинка — лише коли відомі всі 12 підчерг
+                grid[prefix] = overview_row(grid, queues)
+            jobs.append((day_iso, grid))
     try:
         for day_iso, grid in jobs:
             day = date.fromisoformat(day_iso)
@@ -716,7 +851,7 @@ def upload_cards(cf: Cloudflare, state: dict, options: dict, rivne_state: dict |
                 if len(row) not in (48, 576) or done.get(name) == mark:
                     continue
                 png = (draw_overview([row[i:i + 48] for i in range(0, 576, 48)], f"{region} — усі черги", weekday)
-                       if queue in (rivne.PREFIX, IF_PREFIX) else draw_card(bare(queue), row, title))
+                       if queue in (rivne.PREFIX, *BETA) else draw_card(bare(queue), row, title))
                 cf.upload_card(day_iso, queue, row, png)
                 done[name] = mark
                 uploaded += 1
@@ -848,6 +983,9 @@ def main() -> int:
             # Стан не оновлюємо — наступний запуск спробує надіслати ще раз
             print(f"::warning::{label}: не надіслано, повторимо наступного разу")
 
+    # Франківськ раніше за Рівне: його дані вже в Cloudflare, а сайт Рівного буває повільним
+    sent, broken = update_frankivsk(token, cf, state, dry_run)
+    sent_any, failed = sent_any or sent, failed or broken
     sent, broken = update_rivne(token, cf, state, dry_run)
     sent_any, failed = sent_any or sent, failed or broken
     rivne_visible = dict(state.get("rivne", {}))
@@ -869,7 +1007,7 @@ def main() -> int:
         name, key = digest
         try:
             cf.load()
-            if send_digest(token, cf, chat_id, options, key, now, rivne_visible):
+            if send_digest(token, cf, chat_id, options, key, now, rivne_visible, state.get("frankivsk")):
                 state.setdefault("digest", {})[name] = now.date().isoformat()
                 sent_any = True
         except WorkerError as exc:

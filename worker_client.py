@@ -109,6 +109,10 @@ class Cloudflare:
         """Дані Франківська (бета), які збирає Cloudflare: {"days": {"2026-12-16": {"i1.1": "0101…"}}, "updated": …}."""
         return self._request("GET", "/api/frankivsk")
 
+    def ternopil(self) -> dict:
+        """Дані Тернополя (бета), які збирає Cloudflare з адрес кожної підчерги."""
+        return self._request("GET", "/api/ternopil")
+
     def upload_card(self, day: str, queue: str, row: str, png: bytes) -> None:
         """Картинка черги на день — Cloudflare надсилає її, коли людина обирає чергу."""
         try:
