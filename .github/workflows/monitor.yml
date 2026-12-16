@@ -43,13 +43,25 @@ jobs:
 
       # Шрифт для картинок лежить у fonts/, тож встановлювати його не треба
       - name: Налаштувати Python
+        id: py
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: 'pip'
 
-      - name: Встановити залежності
-        run: python -m pip install --quiet --disable-pip-version-check -r requirements.txt
+      # Готове середовище з бібліотеками береться з кешу (~2 с) — pip не запускається.
+      # Новий кеш створиться сам, коли зміниться requirements.txt або версія Python.
+      - name: Бібліотеки з кешу
+        id: venv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Встановити залежності (лише коли кешу ще немає)
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --quiet --disable-pip-version-check -r requirements.txt
 
       - name: Перевірити оновлення та надіслати в Telegram
         env:
@@ -59,7 +71,7 @@ jobs:
           WORKER_URL: ${{ secrets.WORKER_URL }}
           WORKER_KEY: ${{ secrets.WORKER_KEY }}
           SEND_IMAGE: ${{ vars.SEND_IMAGE || '1' }}
-        run: python check.py
+        run: .venv/bin/python check.py
 
       - name: Зберегти стан у репозиторій
         # Навіть після помилки: інакше вже надіслане власнику прийшло б удруге
