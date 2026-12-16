@@ -29,29 +29,39 @@ const TOMORROW = "pw_gpv_image_tomorrow";
 
 const RIVNE_PAGE = "https://www.roe.vsei.ua/disconnections";
 const RIVNE_EVERY = 3; // хв: сторінка Рівного велика, тож дивимося її рідше, ніж Волинь
-const VERSION = "Волинь і Рівне (обл.), нагадування за 15 хв (нічні — о 22:45 і 07:00, вимкнення для кожної адреси), /stats, привітання, зворотний зв'язок, режим розробника, Франківськ 🧪 (адміни), вночі без звуку, день графіка з check.py, картинки Франківська, оптимізовано, пасхалки файлом";
+const VERSION = "Волинь і Рівне (обл.), нагадування за 15 хв (нічні — о 22:45 і 07:00, вимкнення для кожної адреси), /stats, привітання, зворотний зв'язок, режим розробника, Франківськ (для всіх), вночі без звуку, день графіка з check.py, картинки Франківська, Тернопіль 🧪, швидше (Волинь двічі на хвилину), сховати кнопки, підписка на всю область, оптимізовано, пасхалки файлом";
 
 const NUMBERS = [1, 2, 3, 4, 5, 6].flatMap((n) => [`${n}.1`, `${n}.2`]);
 // Області: код для кнопок → назва, префікс черги, підказка, де дізнатися чергу
 const REGIONS = {
   v: { name: "Волинська обл.", prefix: "", find: "Свою чергу можна дізнатися за адресою на сайті Волиньобленерго або з квитанції." },
   r: { name: "Рівненська обл.", prefix: "r", find: `Свою чергу можна дізнатися у списках на сайті Рівнеобленерго: ${RIVNE_PAGE}` },
-  // Бета: бачать і обирають лише адміни (OWNER_ID). Дані бере сам Worker з be-svitlo.oe.if.ua,
-  // GitHub (check.py) про ці черги не знає — /api/subscribers їх не віддає.
-  i: { name: "Івано-Франківська обл.", prefix: "i", beta: true,
+  // Дані бере сам Worker з be-svitlo.oe.if.ua (frankivskTick) і віддає GitHub через /api/frankivsk;
+  // зміни й щоденний графік розсилає GitHub (check.py) — так само, як для Волині й Рівного.
+  // beta: true — бачать і обирають лише адміни (OWNER_ID), а розсилає сам Worker (betaChanged, frankivskDigest)
+  i: { name: "Івано-Франківська обл.", prefix: "i", key: "frankivsk", area: "Івано-Франківська область",
        find: "Свою чергу можна дізнатися на svitlo.oe.if.ua або у Viber-боті Прикарпаттяобленерго." },
+  // Тернопільобленерго з 28.01.2026 не публікує загального графіка — лише «за адресою» на poweron.toe.com.ua.
+  // Загальний збираємо самі: по одній адресі на кожну підчергу (див. ternopilTick).
+  t: { name: "Тернопільська обл.", prefix: "t", beta: true, key: "ternopil", area: "Тернопільська область",
+       find: "Загального графіка Тернопільобленерго не публікує: свою підчергу дізнайтеся за адресою на poweron.toe.com.ua." },
 };
 const QUEUES = Object.values(REGIONS).flatMap(({ prefix }) => NUMBERS.map((n) => prefix + n));
-const regionOf = (queue) => (queue.startsWith("r") ? "r" : queue.startsWith("i") ? "i" : "v");
-const bare = (queue) => queue.replace(/^[ri]/, "");
+// «Уся область» (для груп міст): "*", "r*", "i*" — загальний графік і всі зміни області, без нагадувань по чергах
+const WHOLES = Object.values(REGIONS).filter((region) => !region.beta).map(({ prefix }) => prefix + "*");
+const CODES = [...QUEUES, ...WHOLES]; // усе, що можна зберегти як адресу
+const isWhole = (queue) => queue.endsWith("*");
+const regionOf = (queue) => (queue.startsWith("r") ? "r" : queue.startsWith("i") ? "i" : queue.startsWith("t") ? "t" : "v");
+const bare = (queue) => queue.replace(/^[rit]/, "");
 // Хто адмін: OWNER_ID — один chat id або кілька через кому (перший — власник)
 let admins = new Set();
 const isAdmin = (chatId) => admins.has(String(chatId));
 const allowed = (chatId, queue) => !REGIONS[regionOf(queue)].beta || isAdmin(chatId);
 // Хто що бачить: бета-області — лише адмінам; назву області з тексту питання → код
 const regionsFor = (chatId) => Object.entries(REGIONS).filter(([, region]) => !region.beta || isAdmin(chatId));
-const codeByName = (text) => (text || "").startsWith("Рівненська") ? "r" : (text || "").startsWith("Івано") ? "i" : "";
-const titleOf = (queue) => `${bare(queue)} (${REGIONS[regionOf(queue)].name})`;
+const codeByName = (text) => (text || "").startsWith("Рівненська") ? "r" : (text || "").startsWith("Івано") ? "i"
+  : (text || "").startsWith("Тернопільська") ? "t" : "";
+const titleOf = (queue) => isWhole(queue) ? `усі черги (${REGIONS[regionOf(queue)].name})` : `${bare(queue)} (${REGIONS[regionOf(queue)].name})`;
 const MAX_PLACES = 4;
 const NAME_LIMIT = 24;
 const PRESETS = ["🏠 Мій дім", "❤️ Рідні", "💼 Робота"];
@@ -70,17 +80,19 @@ const LIGHT_BUTTON = { inline_keyboard: [
 const CAT_TEXT = "🍽 Саме час його кормити!";
 const isCat = (name) => ["мусікус", "мусикус"].includes(name.toLowerCase().replace(/[^a-zа-яіїєґ]/g, ""));
 
-const COMMANDS = new Set(["/start", "/add", "/adresy", "/cherga", "/queue", "/stop", "/now", "/status", "/help", "/info", "/all"]);
+const COMMANDS = new Set(["/start", "/add", "/adresy", "/cherga", "/queue", "/stop", "/now", "/status", "/help", "/info", "/all", "/hide", "/menu"]);
 const PAGE_URL = "https://energy.volyn.ua/spozhyvacham/perervy-u-elektropostachanni/hrafik-vidkliuchen/pagephp.php";
 // Сайт, примітка й контакт — лише тут, щоб не захаращувати сповіщення. Лише в цьому файлі
 const INFO_TEXT =
   "ℹ️ Про бота\n\n" +
-  "Надсилаю графік погодинних відключень світла для ваших адрес у Волинській і Рівненській областях: " +
+  "Надсилаю графік погодинних відключень світла для ваших адрес у Волинській, Рівненській та Івано-Франківській областях: " +
   "щодня о 06:00 (на сьогодні) і о 21:00 (на завтра), а зміни — одразу. " +
   "За 15 хвилин до вимкнення й увімкнення світла за графіком — нагадаю (крім 23:00–07:00); " +
   "вимкнути можна в «⚙️ Мої адреси» (для кожної адреси окремо). " +
   "Уночі (23:00–07:00) повідомлення приходять без звуку, щоб не будити.\n\n" +
-  `🌐 Графіки на сайтах:\nВолиньобленерго: ${PAGE_URL}\nРівнеобленерго: ${RIVNE_PAGE}\n\n` +
+  "📢 Для групи чи каналу міста: «➕ Додати адресу» → область → «Уся область» — загальний графік і всі зміни без вибору черги.\n" +
+  "🙈 Кнопки внизу можна згорнути значком ⌨️ біля поля вводу або сховати зовсім («🙈 Сховати кнопки»); повернути — /menu.\n\n" +
+  `🌐 Графіки на сайтах:\nВолиньобленерго: ${PAGE_URL}\nРівнеобленерго: ${RIVNE_PAGE}\nПрикарпаттяобленерго: https://svitlo.oe.if.ua\n\n` +
   "🔎 Свою чергу можна дізнатися за адресою на сайті обленерго або з квитанції.\n\n" +
   "Проєкт некомерційний. Питання чи пропозиція — кнопка «✉️ Написати розробнику» нижче.";
 // Що вміє бот — у привітанні /start
@@ -91,30 +103,41 @@ const FEATURES =
   "☀️ Щодня о 06:00 надсилаю графік на сьогодні, о 21:00 — на завтра\n" +
   "⏰ За 15 хв нагадую про вимкнення й увімкнення світла (з 23:00 до 07:00 не турбую)\n" +
   "🏠 Стежу одразу за кількома адресами (до 4) — для себе й рідних, кожна зі своєю назвою\n" +
-  "🗓 Показую загальний графік усіх черг області";
+  "🗓 Показую загальний графік усіх черг області\n" +
+  "📢 Для груп міст — підписка на всю область, без вибору черги";
 const WELCOME =
-  "👋 Привіт! Я стежу за графіками відключень світла у Волинській і Рівненській областях " +
+  "👋 Привіт! Я стежу за графіками відключень світла у Волинській, Рівненській та Івано-Франківській областях " +
   "і надсилаю лише те, що стосується ваших черг.\n\n" + FEATURES +
   "\n\nПочнімо: оберіть область першої адреси 👇";
 
 // Опис бота в Telegram: description — у порожньому чаті до «Почати» («Що вміє цей бот?»),
 // short_description — у профілі бота. Worker виставляє їх сам, коли змінюється PROFILE_MARK.
-const PROFILE_MARK = "2026-12-15b";
+const PROFILE_MARK = "2026-12-16if";
 const BOT_DESCRIPTION =
-  "👋 Графіки відключень світла для Волинської та Рівненської областей — лише для ваших черг.\n\n" +
+  "👋 Графіки відключень світла для Волинської, Рівненської та Івано-Франківської областей — лише для ваших черг.\n\n" +
   "📊 Графік вашої черги картинкою й текстом\n" +
   "🔔 Зміни графіка — одразу, з «було / стало»\n" +
   "☀️ Щодня о 06:00 і 21:00 — графік на сьогодні й на завтра\n" +
   "⏰ Нагадування за 15 хв до вимкнення й увімкнення світла\n" +
   "🏠 До 4 адрес — для себе й рідних, кожна зі своєю назвою\n\n" +
   "Натисніть «Почати» й оберіть свою чергу.";
-const BOT_SHORT = "Графіки відключень світла Волині й Рівненщини: зміни одразу, нагадування за 15 хв, до 4 адрес.";
+const BOT_SHORT = "Графіки відключень світла Волині, Рівненщини й Прикарпаття: зміни одразу, нагадування за 15 хв.";
 
 async function syncProfile(env) {
   if ((await env.BOT_KV.get("profile")) === PROFILE_MARK) return;
   const long = await tg(env, "setMyDescription", { description: BOT_DESCRIPTION });
   const short = await tg(env, "setMyShortDescription", { short_description: BOT_SHORT });
-  if (long.ok && short.ok) await env.BOT_KV.put("profile", PROFILE_MARK);
+  // Кнопка «Меню» біля поля вводу: через неї можна повернути сховані кнопки
+  const commands = await tg(env, "setMyCommands", { commands: [
+    { command: "now", description: "📊 Мій графік" },
+    { command: "all", description: "🗓 Загальний графік області" },
+    { command: "add", description: "➕ Додати адресу" },
+    { command: "adresy", description: "⚙️ Мої адреси" },
+    { command: "menu", description: "⌨️ Показати кнопки" },
+    { command: "hide", description: "🙈 Сховати кнопки" },
+    { command: "info", description: "ℹ️ Інфо" },
+  ] });
+  if (long.ok && short.ok && commands.ok) await env.BOT_KV.put("profile", PROFILE_MARK);
 }
 
 // Донат: посилання на банку зі змінної DONATE_URL (Cloudflare → Settings → Variables).
@@ -141,6 +164,7 @@ const queueKeyboard = (code) => ({
   inline_keyboard: [
     ...[1, 2, 3, 4, 5, 6].map((n) =>
       [`${n}.1`, `${n}.2`].map((q) => ({ text: `Черга ${q}`, callback_data: `q:${REGIONS[code].prefix}${q}` }))),
+    ...(REGIONS[code].beta ? [] : [[{ text: "📢 Уся область — усі черги (для груп)", callback_data: `q:${REGIONS[code].prefix}*` }]]),
     [{ text: "⬅️ Інша область", callback_data: "o:" }],
   ],
 });
@@ -152,19 +176,34 @@ const PLACES = ["⚙️ Мої адреси", "adresy"];
 const INFO = ["ℹ️ Інфо", "info"];
 const ALL = ["🗓 Загальний графік", "all"];
 const DEV = ["🛠 Розробник", "dev"]; // бачить лише власник (OWNER_ID)
+const HIDE = ["🙈 Сховати кнопки", "hide"]; // повернути — /menu
 const BUTTON_COMMANDS = new Map([
-  ...[NOW, ALL, ADD, PLACES, INFO, DEV].map(([label, action]) => [label, `/${action}`]),
+  ...[NOW, ALL, ADD, PLACES, INFO, DEV, HIDE].map(([label, action]) => [label, `/${action}`]),
   // Кнопки зі старого меню, що ще висять у людей
   ["🔄 Змінити чергу", "/adresy"],
   ["🔕 Відписатися", "/stop"],
 ]);
 
 // Кнопки внизу екрана; у групі — під повідомленням, бо звичайного тексту бот там не бачить
-function menuFor(chatId) {
-  const rows = [[NOW, ALL], [ADD, PLACES], [INFO], ...(isAdmin(chatId) ? [[DEV]] : [])];
+// is_persistent: false — кнопки можна згорнути значком ⌨️ біля поля вводу; «🙈 Сховати кнопки» прибирає їх зовсім
+function menuFor(chatId, hidden = false) {
+  if (hidden) return undefined; // людина сховала кнопки — не повертаємо їх, доки не попросить (/menu)
+  const rows = [[NOW, ALL], [ADD, PLACES], [INFO, HIDE], ...(isAdmin(chatId) ? [[DEV]] : [])];
   return Number(chatId) < 0
     ? { inline_keyboard: rows.map((row) => row.map(([text, action]) => ({ text, callback_data: `a:${action}` }))) }
-    : { keyboard: rows.map((row) => row.map(([text]) => ({ text }))), resize_keyboard: true, is_persistent: true };
+    : { keyboard: rows.map((row) => row.map(([text]) => ({ text }))), resize_keyboard: true, is_persistent: false };
+}
+// Меню з урахуванням того, чи людина сховала кнопки (h у metadata підписки)
+async function menu(env, chatId) {
+  const { metadata } = await env.BOT_KV.getWithMetadata(`sub:${chatId}`);
+  return menuFor(chatId, Boolean(metadata?.h));
+}
+// Сховати (true) чи повернути (false) кнопки; без підписки ховати нема чого зберігати
+async function setHidden(env, chatId, hidden) {
+  const { metadata } = await env.BOT_KV.getWithMetadata(`sub:${chatId}`);
+  if (!metadata || Boolean(metadata.h) === hidden) return;
+  const { h, ...rest } = metadata;
+  await env.BOT_KV.put(`sub:${chatId}`, "1", { metadata: hidden ? { ...rest, h: 1 } : rest });
 }
 
 let botUsername = null; // кеш між запитами
@@ -177,6 +216,7 @@ function readAdmins(env) {
 let setupDone = ""; // разові справи вже зроблено в цьому екземплярі Worker
 let lastDispatch = 0; // коли востаннє запускали GitHub (у межах одного екземпляра Worker)
 const DISPATCH_GAP = 100_000; // мс: GitHub ще працює над попереднім запуском — не дублюємо
+const SECOND_LOOK = 30_000; // мс від початку хвилини: другий погляд на сайт Волині
 const FALLBACK_EVERY = 3; // хв: як часто запускати GitHub, коли сайт не відповідає Cloudflare
 
 export default {
@@ -212,23 +252,35 @@ export default {
 
   async scheduled(event, env) {
     readAdmins(env);
+    let reminded = 0; // скільки повідомлень уже надіслали в цьому запуску (ліміт — 50 зовнішніх запитів)
     try {
       if (setupDone !== PROFILE_MARK) {
         await migrateMutes(env);
         await syncProfile(env);
         setupDone = PROFILE_MARK; // у цьому екземплярі Worker більше не перевіряємо
       }
-      await remind(event, env);
+      reminded = (await remind(event, env)) || 0;
     } catch (err) {
       // Нагадування не має зупинити перевірку графіка
       console.error("remind failed:", err && err.message);
     }
-    await checkSchedule(event, env);
+    const started = await checkSchedule(event, env).catch((err) => {
+      console.error("schedule check failed:", err && err.message);
+      return true; // другого погляду не робимо
+    });
     try {
       await frankivskDigest(event, env);
-      await frankivskTick(event, env);
+      await frankivskTick(event, env, reminded);
+      if (!reminded) await ternopilTick(event, env);
     } catch (err) {
       console.error("frankivsk failed:", err && err.message);
+    }
+    // Cron — щохвилини, тож у середньому зміну Волині помічали б за ~30 с. Дивимося сайт ще раз
+    // посеред хвилини: очікування не витрачає процесорного часу (ліміт — 10 мс CPU), а запитів +2.
+    if (!started) {
+      const wait = event.scheduledTime + SECOND_LOOK - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      await checkSchedule(event, env, true).catch((err) => console.error("second look failed:", err && err.message));
     }
   },
 };
@@ -240,7 +292,8 @@ export default {
 // могла б пропустити зміну в іншій. Так само робить PowerOutageIF (12 запитів кожні 120 с).
 // Дані — у KV "frankivsk" {mark, updated, days: {"2026-12-16": {"i1.1": "0101…" (48 півгодин)}}}.
 const IF_API = "https://be-svitlo.oe.if.ua/schedule-by-queue?queue=";
-const IF_EVERY = 2; // хв між перевірками
+const IF_EVERY = 1; // хв між перевірками (раніше — 2)
+const IF_BUDGET = 25; // якщо в цій хвилині вже надіслано більше нагадувань — Франківськ перевіримо наступної
 
 async function ifFetch(queue) {
   const response = await fetch(IF_API + encodeURIComponent(queue), {
@@ -267,9 +320,10 @@ function ifRow(periods) {
   return row.join("");
 }
 
-async function frankivskTick(event, env) {
+async function frankivskTick(event, env, reminded = 0) {
   const minute = new Date(event.scheduledTime).getUTCMinutes();
-  if (minute % IF_EVERY || waveOf(event.scheduledTime)) return; // у хвилини нагадувань не тратимо запити
+  // 12 запитів; у хвилину великої хвилі нагадувань (понад IF_BUDGET листів) пропускаємо, щоб не перевищити 50
+  if (minute % IF_EVERY || reminded > IF_BUDGET) return;
   const known = JSON.parse((await env.BOT_KV.get("frankivsk")) || "null");
   const answers = await Promise.all(NUMBERS.map((number) => ifFetch(number)));
   const days = {};
@@ -278,7 +332,13 @@ async function frankivskTick(event, env) {
   });
   const all = answers.flat();
   const mark = ifMark(all);
-  if (known && known.mark === mark && JSON.stringify(known.days) === JSON.stringify(days)) return; // без змін — без запису
+  const same = known && JSON.stringify(known.days) === JSON.stringify(days);
+  if (same && known.pending) {
+    // Зміну ще не передали GitHub (попередній запуск був щойно) — пробуємо знову
+    if (await startGitHub(env).catch(() => false)) await env.BOT_KV.put("frankivsk", JSON.stringify({ ...known, pending: false }));
+    return;
+  }
+  if (known && known.mark === mark && same) return; // без змін — без запису
   // «Оновлено» — найпізніший час публікації ("15.12.2026 21:33" → "15.12 21:33")
   const stamp = (text) => { const [d, t = ""] = String(text || "").split(" "); return `${ifDate(d)} ${t}`; };
   const latest = all.map((day) => day.createdAt).filter(Boolean).sort((a, b) => stamp(a).localeCompare(stamp(b))).pop();
@@ -288,14 +348,21 @@ async function frankivskTick(event, env) {
     if (known.mark !== mark) await env.BOT_KV.put("frankivsk", JSON.stringify(next));
     return;
   }
-  await env.BOT_KV.put("frankivsk", JSON.stringify(next));
-  if (known) await frankivskChanged(env, known, next);
-  // Картинки (загальний графік і черги) малює GitHub — він забере дані через /api/frankivsk
-  await startGitHub(env).catch((err) => console.error("frankivsk cards dispatch failed:", err && err.message));
+  // Розсилку змін і картинки робить GitHub — він забере дані через /api/frankivsk.
+  // Якщо GitHub щойно запускали (DISPATCH_GAP), позначаємо pending і запустимо наступної хвилини
+  const started = await startGitHub(env).catch((err) => {
+    console.error("frankivsk dispatch failed:", err && err.message);
+    return false;
+  });
+  await env.BOT_KV.put("frankivsk", JSON.stringify({ ...next, pending: !started }));
+  if (known) await frankivskChanged(env, known, next); // режим розробника (і бета — адмінам)
 }
 
 // Зміни: підписникам (адмінам) — «Було / Стало» по їхніх чергах; у режимі розробника — усі черги
-async function frankivskChanged(env, before, after) {
+const frankivskChanged = (env, before, after) => betaChanged(env, "i", before, after);
+
+// Зміни в бета-області (Франківськ, Тернопіль): адмінам з адресами — «Було / Стало», у режимі розробника — усі черги
+async function betaChanged(env, code, before, after) {
   const view = (row) => (row ? offRanges(row).join(", ") || "без відключень" : "—");
   const changes = [];
   for (const [offset, label] of [[0, "на сьогодні"], [1, "на завтра"]]) {
@@ -304,13 +371,14 @@ async function frankivskChanged(env, before, after) {
     if (!now) continue;
     const old = before.days?.[date];
     for (const number of NUMBERS) {
-      const queue = `i${number}`;
-      if (old && old[queue] === now[queue]) continue;
+      const queue = `${code}${number}`;
+      if (!now[queue] || (old && (old[queue] === now[queue] || old[queue] === undefined))) continue; // undefined — підчергу щойно знайшли
       changes.push({ queue, label, date, old: old?.[queue], now: now[queue] });
     }
   }
   if (!changes.length) return;
-  const people = Object.entries(await listSubs(env)).filter(([id]) => isAdmin(id));
+  // Відкриту область (Франківськ) розсилає GitHub разом із картинками; тут — лише бета (адмінам)
+  const people = REGIONS[code].beta ? Object.entries(await listSubs(env)).filter(([id]) => isAdmin(id)) : [];
   for (const [chatId, places] of people) {
     const sections = [];
     for (const [queue, names] of byQueue(places)) {
@@ -326,7 +394,7 @@ async function frankivskChanged(env, before, after) {
   if (ownerId && (await env.BOT_KV.get("dev"))) {
     const groups = new Map();
     for (const c of changes) {
-      const key = `${c.old ? "🔁 Зміни" : "🆕 Опубліковано"} · Івано-Франківська обл., ${c.label} (${c.date.slice(8)}.${c.date.slice(5, 7)})`;
+      const key = `${c.old ? "🔁 Зміни" : "🆕 Опубліковано"} · ${REGIONS[code].name}, ${c.label} (${c.date.slice(8)}.${c.date.slice(5, 7)})`;
       (groups.get(key) || groups.set(key, []).get(key)).push(`${bare(c.queue)}: ${c.old ? `${view(c.old)} → ` : ""}${view(c.now)}`);
     }
     await sendAuto(env, ownerId, `🛠 Графіки змінилися\n\n${[...groups].map(([k, lines]) => `${k}:\n${lines.join("\n")}`).join("\n\n")}`);
@@ -344,28 +412,184 @@ async function frankivskDigest(event, env) {
   if (done[name] === today) return;
   await env.BOT_KV.put("ifdigest", JSON.stringify({ ...done, [name]: today }), { expirationTtl: 3 * 86400 });
 
-  const data = JSON.parse((await env.BOT_KV.get("frankivsk")) || "null");
   const date = name === "morning" ? today : addDays(today, 1);
-  const grid = data?.days?.[date];
+  const data = { i: JSON.parse((await env.BOT_KV.get("frankivsk")) || "null"), t: JSON.parse((await env.BOT_KV.get("ternopil")) || "null") };
   const title = `${name === "morning" ? "☀️ Графік на сьогодні" : "🌙 Графік на завтра"}, ${date.slice(8)}.${date.slice(5, 7)}`;
   for (const [chatId, places] of Object.entries(await listSubs(env))) {
-    const mine = [...byQueue(places)].filter(([queue]) => regionOf(queue) === "i");
+    const mine = [...byQueue(places)].filter(([queue]) => REGIONS[regionOf(queue)].beta);
     if (!mine.length || !isAdmin(chatId)) continue;
+    const updated = [...new Set(mine.map(([queue]) => data[regionOf(queue)]?.updated).filter(Boolean))].join(", ");
     const sections = mine.map(([queue, names]) => {
+      const grid = data[regionOf(queue)]?.days?.[date];
       const hours = grid?.[queue] ? offRanges(grid[queue]) : null;
       return `${names.filter(Boolean).join(", ") || "Черга"} — черга ${titleOf(queue)}:\n` +
         (names.every((n) => n && isCat(n)) ? CAT_TEXT
           : hours === null ? "графіка ще немає (очікується)" : hours.length ? `без світла ${hours.join(", ")}` : "відключень немає ✅");
     });
-    await sendAuto(env, chatId, `${title}\n\n${sections.join("\n\n")}\n\n🧪 Бета · оновлено ${data?.updated || "—"}`);
+    await sendAuto(env, chatId, `${title}\n\n${sections.join("\n\n")}\n\n🧪 Бета · оновлено ${updated || "—"}`);
   }
+}
+
+// ---------- Тернопільська обл. (бета, лише адміни) ----------
+// Тернопільобленерго віддає графік лише за адресою (poweron.toe.com.ua, той самий тип сервісу, що й у Волині):
+//   GET /a_gpv_g?after&before&time=<cityId><streetId><будинок>, X-debug-key: base64("місто/вулиця/будинок")
+//   → {"hydra:member": [{dateGraph, dateCreate, dataJson: {"3.2": {times: {"00:00": "0", "19:30": "10", "20:00": "1"…}}}}]}
+//   "0" — світло є, "1" — немає, "10" — можливе відключення (у бета-версії рахуємо відключенням).
+// Загальний графік збираємо самі: у довіднику будинків (pw-accounts/building-names, поле chergGpv) шукаємо
+// по одній адресі на кожну з 12 підчерг. У самому Тернополі лише 8 підчерг — решту шукаємо в інших громадах.
+// Формат — з бібліотеки ukraine-energy-monitor (MIT, Yevhen Fastiuk).
+const TE_API = "https://api-poweron.toe.com.ua/api";
+const TE_HOME = 1032;            // Тернопіль
+const TE_BUDGET = 15;            // запитів до довідника за один запуск, поки шукаємо адреси
+const TE_STREETS_PER_CITY = 40;  // більше вулиць одного міста не перебираємо — далі інші громади
+const TE_STATES = { "0": "0", "1": "1", "10": "1" };
+const TE_TIMES = [...Array(48)].map((_, n) => `${String(n >> 1).padStart(2, "0")}:${n % 2 ? "30" : "00"}`);
+const teGroup = (value) => { const m = /^\s*([1-6])\s*[.,\-/]\s*([12])\s*$/.exec(String(value ?? "")); return m ? `${m[1]}.${m[2]}` : null; };
+const TE_ADDRESS = /^\d{1,9}\/\d{1,9}\/[^\x00-\x1f\x7f]{1,30}$/;
+const b64 = (text) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+
+async function teGet(path, params, headers = {}) {
+  const response = await fetch(`${TE_API}${path}?${new URLSearchParams(params)}`, {
+    headers: { "User-Agent": "Mozilla/5.0 (volyn-outage-bot)", Accept: "application/json", ...headers },
+  });
+  if (!response.ok) throw new Error(`${path} ${response.status}`);
+  return response.json();
+}
+// Довідник відповідає то списком, то JSON-LD колекцією
+const teList = (payload, key) => {
+  const list = key ? payload?.[key] : Array.isArray(payload) ? payload : payload?.["hydra:member"] ?? payload?.member;
+  return Array.isArray(list) ? list : [];
+};
+
+// Графік однієї адреси: {days: {день: {row, created}}, moved: адреса вже в іншій підчерзі}
+async function teSchedule(address, group, today) {
+  const [city, street, ...rest] = address.split("/");
+  const payload = await teGet("/a_gpv_g", {
+    after: `${addDays(today, -1)}T12:00:00+00:00`, before: `${addDays(today, 2)}T00:00:00+00:00`,
+    time: `${city}${street}${rest.join("/")}`,
+  }, { Accept: "application/ld+json", "X-debug-key": b64(address) });
+  const members = payload?.["hydra:member"];
+  const result = { days: {}, moved: false };
+  if (members == null) return result; // нічого не опубліковано
+  if (!Array.isArray(members)) throw new Error("a_gpv_g: не список");
+  for (const member of members.slice(0, 10)) {
+    const when = Date.parse(member?.dateGraph || "");
+    if (Number.isNaN(when)) continue;
+    const data = member.dataJson && typeof member.dataJson === "object" ? member.dataJson : {};
+    const entry = Object.entries(data).find(([key]) => teGroup(key) === group);
+    if (!entry) {
+      if (Object.keys(data).some(teGroup)) result.moved = true;
+      continue;
+    }
+    const row = TE_TIMES.map((time) => TE_STATES[entry[1]?.times?.[time]]);
+    if (row.includes(undefined)) continue; // нерозпізнаний графік
+    const day = kyivMoment(when).day;
+    const created = member.dateCreate || "";
+    if (!result.days[day] || created >= result.days[day].created) result.days[day] = { row: row.join(""), created };
+  }
+  return result;
+}
+
+// Пошук адрес підчерг у довіднику: потроху за кожен запуск, прогрес — у te.scan
+async function teDiscover(te, budget, today) {
+  let used = 0;
+  while (!te.done && used < budget) {
+    const scan = te.scan;
+    if (scan.cities && scan.ci >= scan.cities.length && Object.keys(te.addr).length < 12 && scan.restarted !== today) {
+      // Дійшли до кінця, а підчерги бракує (будинок перевели) — шукаємо спочатку, не частіше разу на добу
+      Object.assign(scan, { cities: null, restarted: today });
+    }
+    if (!scan.cities) {
+      const ids = teList(await teGet("/pw_cities", { pagination: "false" })).map((c) => Number(c?.id)).filter(Boolean);
+      used++;
+      Object.assign(scan, { cities: [TE_HOME, ...ids.filter((id) => id !== TE_HOME)], ci: 0, streets: null, si: 0 });
+      continue;
+    }
+    if (scan.ci >= scan.cities.length) { te.done = true; break; } // перебрали все — що знайшли, те й маємо
+    const city = scan.cities[scan.ci];
+    if (!scan.streets) {
+      scan.streets = teList(await teGet("/pw_streets", { pagination: "false", "city.id": city }))
+        .map((x) => Number(x?.id)).filter(Boolean).slice(0, TE_STREETS_PER_CITY);
+      scan.si = 0;
+      used++;
+      continue;
+    }
+    if (scan.si >= scan.streets.length) { scan.ci++; scan.streets = null; continue; }
+    const street = scan.streets[scan.si++];
+    const buildings = teList(await teGet("/pw-accounts/building-names", { cityId: city, streetId: street }), "buildingNames");
+    used++;
+    for (const building of buildings) {
+      const group = teGroup(building?.chergGpv);
+      const address = `${city}/${street}/${String(building?.buildingName || "").trim()}`;
+      if (group && !te.addr[group] && TE_ADDRESS.test(address) && !(te.bad || []).includes(address)) te.addr[group] = address;
+    }
+    if (Object.keys(te.addr).length >= 12) te.done = true;
+  }
+  return used;
+}
+
+async function ternopilTick(event, env) {
+  const ms = event.scheduledTime;
+  const minute = new Date(ms).getUTCMinutes();
+  if (minute % 2 === 0 || waveOf(ms)) return; // парні хвилини — Франківськ; у хвилини нагадувань — без запитів
+  const known = JSON.parse((await env.BOT_KV.get("ternopil")) || "null");
+  const te = known ? JSON.parse(JSON.stringify(known)) : { addr: {}, scan: {}, done: false, days: {}, updated: "" };
+  te.scan ||= {};
+  te.addr ||= {};
+  try {
+    if (!te.done) await teDiscover(te, TE_BUDGET, kyivDay(ms));
+    te.error = "";
+  } catch (err) {
+    te.error = String((err && err.message) || err).slice(0, 80);
+  }
+
+  // Графік — раз на ~5 хв (і одразу, щойно знайшли перші адреси)
+  const hadDays = Object.keys(known?.days || {}).length > 0;
+  if (Object.keys(te.addr).length && (!hadDays || minute % 10 === 1 || minute % 10 === 5)) {
+    const today = kyivDay(ms);
+    const days = {};
+    const failed = [];
+    let created = "";
+    await Promise.all(Object.entries(te.addr).map(async ([group, address]) => {
+      try {
+        const answer = await teSchedule(address, group, today);
+        if (answer.moved) { // будинок перевели в іншу підчергу — шукаємо іншу адресу, цю більше не беремо
+          te.bad = [...(te.bad || []), address].slice(-20);
+          delete te.addr[group];
+          te.done = false;
+          return;
+        }
+        for (const [day, value] of Object.entries(answer.days)) {
+          (days[day] ||= {})[`t${group}`] = value.row;
+          if (value.created > created) created = value.created;
+        }
+      } catch (err) {
+        failed.push(group);
+        te.error = String((err && err.message) || err).slice(0, 80);
+      }
+    }));
+    for (const group of failed) { // не відповіла — лишаємо, що знали, щоб не було хибних «змін»
+      for (const [day, grid] of Object.entries(known?.days || {})) if (grid[`t${group}`]) (days[day] ||= {})[`t${group}`] = grid[`t${group}`];
+    }
+    for (const day of Object.keys(days)) if (day < today) delete days[day];
+    te.days = days;
+    if (created) te.updated = kyivTime(Date.parse(created));
+    const changed = JSON.stringify(known?.days || {}) !== JSON.stringify(days);
+    if (JSON.stringify(known) !== JSON.stringify(te)) await env.BOT_KV.put("ternopil", JSON.stringify(te)); // лише якщо щось змінилося
+    if (changed && hadDays) await betaChanged(env, "t", known, te);
+    if (changed) await startGitHub(env).catch((err) => console.error("ternopil cards dispatch failed:", err && err.message));
+    return;
+  }
+  if (JSON.stringify(known) !== JSON.stringify(te)) await env.BOT_KV.put("ternopil", JSON.stringify(te)); // прогрес пошуку
 }
 
 // Графік і Франківськ разом — для показу, нагадувань і статистики
 async function loadOptions(env) {
   const options = JSON.parse((await env.BOT_KV.get("schedule")) || "{}");
-  const frankivsk = await env.BOT_KV.get("frankivsk");
-  if (frankivsk) options.frankivsk = JSON.parse(frankivsk);
+  for (const key of ["frankivsk", "ternopil"]) {
+    const data = await env.BOT_KV.get(key);
+    if (data) options[key] = JSON.parse(data);
+  }
   return options;
 }
 
@@ -391,8 +615,12 @@ async function api(path, request, env) {
     const subs = Object.fromEntries(Object.entries(places).map(([id, list]) => [id, list[0][0]]));
     return Response.json({ subs, places });
   }
+  if (path === "/api/ternopil" && request.method === "GET") {
+    const data = JSON.parse((await env.BOT_KV.get("ternopil")) || "{}");
+    return Response.json({ days: data.days || {}, updated: data.updated || "" });
+  }
   if (path === "/api/frankivsk" && request.method === "GET") {
-    // Дані Франківська для GitHub — щоб намалював картинки (самі розсилки робить Worker)
+    // Дані Франківська для GitHub: розсилка змін, щоденний графік і картинки
     const data = JSON.parse((await env.BOT_KV.get("frankivsk")) || "{}");
     return Response.json({ days: data.days || {}, updated: data.updated || "" });
   }
@@ -413,7 +641,7 @@ async function api(path, request, env) {
     const queue = params.get("q") || "";
     const row = params.get("row") || "";
     const png = await request.arrayBuffer();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !(queue === "r" || queue === "i" ? /^[01]{576}$/.test(row) : QUEUES.includes(queue) && /^[01]{48}$/.test(row))
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !(queue === "r" || queue === "i" || queue === "t" ? /^[01]{576}$/.test(row) : QUEUES.includes(queue) && /^[01]{48}$/.test(row))
         || png.byteLength < 8 || png.byteLength > 5_000_000) {
       return new Response("bad card", { status: 400 });
     }
@@ -455,7 +683,7 @@ function placesFrom(metadata) {
   if (!metadata) return [];
   if (Array.isArray(metadata.p)) {
     return metadata.p
-      .filter((place) => Array.isArray(place) && QUEUES.includes(place[0]))
+      .filter((place) => Array.isArray(place) && CODES.includes(place[0]))
       .map(([queue, name, quiet]) => (quiet ? [queue, String(name || ""), 1] : [queue, String(name || "")]));
   }
   return QUEUES.includes(metadata.q) ? [[metadata.q, LEGACY_NAME]] : [];
@@ -471,7 +699,9 @@ async function savePlaces(env, chatId, places) {
   if (!places.length) return forget(env, chatId, "left");
   const { metadata } = await env.BOT_KV.getWithMetadata(`sub:${chatId}`);
   const since = metadata ? metadata.s : kyivDay();
-  await env.BOT_KV.put(`sub:${chatId}`, "1", { metadata: since ? { p: places, s: since } : { p: places } });
+  await env.BOT_KV.put(`sub:${chatId}`, "1", {
+    metadata: { p: places, ...(since ? { s: since } : {}), ...(metadata?.h ? { h: 1 } : {}) },
+  });
 }
 
 // Відписка: left — сам відписався, blocked — заблокував бота. Рахуємо лише справжніх підписників.
@@ -545,7 +775,7 @@ async function statsText(env) {
     "📈 Статистика бота",
     "",
     `👥 Підписників: ${people.length} (особисті ${people.length - groups}, групи ${groups})`,
-    `📍 Адрес: ${all.length} — Волинь ${inRegion("v")}, Рівне ${inRegion("r")}, Франківськ 🧪 ${inRegion("i")}`,
+    `📍 Адрес: ${all.length} — Волинь ${inRegion("v")}, Рівне ${inRegion("r")}, Франківськ ${inRegion("i")}, Тернопіль 🧪 ${inRegion("t")}`,
     `🔔 Нагадування: усі ${people.length - quiet - partly} · частково ${partly} · вимкнено ${quiet}`,
     `🐱 Мусікусів: ${cats}`,
     `📬 Побажань у пошті: ${(await inboxKeys(env)).length}`,
@@ -558,12 +788,14 @@ async function statsText(env) {
     "Популярні черги:",
     `Волинь: ${top("v")}`,
     `Рівне: ${top("r")}`,
-    `Франківськ 🧪: ${top("i")}`,
+    `Франківськ: ${top("i")}`,
+    `Тернопіль 🧪: ${top("t")}`,
     "",
     "📊 Графіки на сайтах",
     `Волинь: сьогодні — ${uploadedAt(options[TODAY])}, завтра — ${uploadedAt(options[TOMORROW])}`,
     `Рівне: оновлено ${rivne}`,
-    `Франківськ 🧪: оновлено ${options.frankivsk?.updated || "невідомо"}`,
+    `Франківськ: оновлено ${options.frankivsk?.updated || "невідомо"}`,
+    `Тернопіль 🧪: оновлено ${options.ternopil?.updated || "невідомо"}, адрес підчерг ${Object.keys(options.ternopil?.addr || {}).length}/12`,
     "",
     `⚙️ Worker: ${VERSION}`,
   ].join("\n");
@@ -609,7 +841,7 @@ async function migrateMutes(env) {
 }
 
 function labelOf([queue, name]) {
-  const where = `${REGIONS[regionOf(queue)].name}, черга ${bare(queue)}`;
+  const where = `${REGIONS[regionOf(queue)].name}, ${isWhole(queue) ? "усі черги" : `черга ${bare(queue)}`}`;
   return name ? `${name} — ${where}` : where;
 }
 
@@ -734,7 +966,7 @@ function ask(env, chatId, text) {
 }
 
 const addPrompt = (queue) =>
-  `✏️ Як назвати адресу з чергою ${titleOf(queue)}? Напишіть назву у відповідь на це повідомлення, наприклад: Квартира.`;
+  `✏️ Як назвати адресу з чергою ${isWhole(queue) ? `«усі черги» (${REGIONS[regionOf(queue)].name})` : titleOf(queue)}? Напишіть назву у відповідь на це повідомлення, наприклад: Квартира.`;
 const renamePrompt = (index, [queue, name]) =>
   `✏️ Нова назва для адреси №${index + 1} (${REGIONS[regionOf(queue)].name}, черга ${bare(queue)}), зараз «${name || "без назви"}». ` +
   "Напишіть її у відповідь на це повідомлення.";
@@ -752,7 +984,9 @@ function nameKeyboard(queue) {
 
 function placesView(places) {
   const quiet = places.filter(isQuiet).length;
-  const status = quiet === places.length
+  const own = places.filter(([queue]) => !isWhole(queue)).length; // лише черги мають нагадування
+  const status = !own ? "📢 Для всієї області нагадувань за 15 хв немає — лише графік і зміни."
+    : quiet === own
     ? "🔕 Нагадування за 15 хв до вимкнення й увімкнення світла вимкнено."
     : "🔔 За 15 хв до вимкнення й увімкнення світла надішлю нагадування (крім 23:00–07:00)" +
       (quiet ? " — для адрес без 🔕." : ".");
@@ -762,15 +996,13 @@ function placesView(places) {
       "\n\n✏️ — перейменувати, 🔔/🔕 — нагадування для цієї адреси, 🗑 — прибрати.\n" + status
     : "У вас поки немає адрес.";
   const rows = places.map((place, i) => [
-    { text: `✏️ ${place[1] || `Черга ${titleOf(place[0])}`}`, callback_data: `r:${i}:${place[0]}` },
-    { text: isQuiet(place) ? "🔕" : "🔔", callback_data: `m:${i}:${place[0]}` },
+    { text: `✏️ ${place[1] || (isWhole(place[0]) ? `📢 ${REGIONS[regionOf(place[0])].name}` : `Черга ${titleOf(place[0])}`)}`, callback_data: `r:${i}:${place[0]}` },
+    ...(isWhole(place[0]) ? [] : [{ text: isQuiet(place) ? "🔕" : "🔔", callback_data: `m:${i}:${place[0]}` }]),
     { text: "🗑", callback_data: `d:${i}:${place[0]}` },
   ]);
   if (places.length < MAX_PLACES) rows.push([{ text: ADD[0], callback_data: "x:add" }]);
-  if (places.length) {
-    rows.push([{ text: quiet === places.length ? "🔔 Увімкнути всі нагадування" : "🔕 Вимкнути всі нагадування", callback_data: "x:remind" }]);
-    rows.push([{ text: "🔕 Відписатися від усього", callback_data: "x:stop" }]);
-  }
+  if (own) rows.push([{ text: quiet === own ? "🔔 Увімкнути всі нагадування" : "🔕 Вимкнути всі нагадування", callback_data: "x:remind" }]);
+  if (places.length) rows.push([{ text: "🔕 Відписатися від усього", callback_data: "x:stop" }]);
   return { text, keyboard: { inline_keyboard: rows } };
 }
 
@@ -799,7 +1031,7 @@ async function askQueue(env, chatId, places) {
 
 // Додати адресу й показати її графік
 async function addPlace(env, chatId, queue, name) {
-  if (!allowed(chatId, queue)) return send(env, chatId, "Ця область поки недоступна.", menuFor(chatId));
+  if (!allowed(chatId, queue)) return send(env, chatId, "Ця область поки недоступна.", (await menu(env, chatId)));
   const places = await getPlaces(env, chatId);
   const place = [queue, name];
   if (!places.some(([q, n]) => q === queue && n === name)) {
@@ -810,13 +1042,14 @@ async function addPlace(env, chatId, queue, name) {
       if (places.length === 1) await bump(env, "new"); // перша адреса — новий підписник
     } catch (err) {
       console.error("KV put failed:", err && err.message);
-      return send(env, chatId, "Не вдалося зберегти адресу. Спробуйте трохи пізніше.", menuFor(chatId));
+      return send(env, chatId, "Не вдалося зберегти адресу. Спробуйте трохи пізніше.", (await menu(env, chatId)));
     }
   }
   const more = places.length < MAX_PLACES ? `\nЩе одну адресу можна додати кнопкою «${ADD[0]}».` : "";
-  return sendSchedule(env, chatId, [place],
-    `Готово! ${labelOf(place)}: надсилатиму графік щодня о 06:00 і 21:00, зміни — одразу, а за 15 хв до вимкнення й увімкнення світла — нагадування.${more}`,
-    menuFor(chatId));
+  return sendMine(env, chatId, [place], isWhole(queue)
+    ? `Готово! ${labelOf(place)}: надсилатиму загальний графік області щодня о 06:00 і 21:00 і всі зміни — одразу (нагадувань за 15 хв для всієї області немає).${more}`
+    : `Готово! ${labelOf(place)}: надсилатиму графік щодня о 06:00 і 21:00, зміни — одразу, а за 15 хв до вимкнення й увімкнення світла — нагадування.${more}`,
+    (await menu(env, chatId)));
 }
 
 async function onButton(query, env) {
@@ -875,8 +1108,10 @@ async function onButton(query, env) {
     // Усі адреси разом: якщо хоч одна з нагадуваннями — вимикаємо всі, інакше вмикаємо всі
     const places = await getPlaces(env, chatId);
     if (!places.length) return answer();
-    const quiet = !places.every(isQuiet);
-    await savePlaces(env, chatId, places.map((place) => setQuiet(place, quiet)));
+    const own = places.filter(([queue]) => !isWhole(queue));
+    if (!own.length) return answer();
+    const quiet = !own.every(isQuiet);
+    await savePlaces(env, chatId, places.map((place) => (isWhole(place[0]) ? place : setQuiet(place, quiet))));
     await answer(quiet ? "Нагадування вимкнено для всіх адрес" : "Нагадування увімкнено для всіх адрес");
     const view = placesView(await getPlaces(env, chatId));
     return edit(view.text, view.keyboard);
@@ -900,10 +1135,10 @@ async function onButton(query, env) {
   if (kind === "l" && REGIONS[first] && (!REGIONS[first].beta || isAdmin(chatId))) {
     await answer();
     await edit(`Загальний графік: ${REGIONS[first].name}`);
-    return sendGeneral(env, chatId, first, (await getPlaces(env, chatId)).length ? menuFor(chatId) : regionKeyboard("o", chatId));
+    return sendGeneral(env, chatId, first, (await getPlaces(env, chatId)).length ? await menu(env, chatId) : regionKeyboard("o", chatId));
   }
-  if ((kind === "q" || kind === "n") && QUEUES.includes(first) && !allowed(chatId, first)) return answer();
-  if ((kind === "q" || kind === "n") && QUEUES.includes(first)) {
+  if ((kind === "q" || kind === "n") && CODES.includes(first) && !allowed(chatId, first)) return answer();
+  if ((kind === "q" || kind === "n") && CODES.includes(first)) {
     const places = await getPlaces(env, chatId);
     const known = kind === "n" && places.some(([q, n]) => q === first && n === (second === "-" ? "" : PRESETS[Number(second)]));
     if (places.length >= MAX_PLACES && !known) {
@@ -911,12 +1146,12 @@ async function onButton(query, env) {
       return askQueue(env, chatId, places);
     }
   }
-  if (kind === "q" && QUEUES.includes(first)) {
+  if (kind === "q" && CODES.includes(first)) {
     // Черга обрана — питаємо назву
     await answer();
     return edit(`${labelOf([first, ""])}. Як назвати цю адресу?`, nameKeyboard(first));
   }
-  if (kind === "n" && QUEUES.includes(first)) {
+  if (kind === "n" && CODES.includes(first)) {
     if (second === "c") {
       await answer();
       await edit(`${labelOf([first, ""])}: напишіть назву у відповідь на наступне повідомлення.`);
@@ -928,7 +1163,7 @@ async function onButton(query, env) {
     await edit(`✅ ${labelOf([first, name])}`);
     return addPlace(env, chatId, first, name);
   }
-  if ((kind === "r" || kind === "d" || kind === "m") && QUEUES.includes(second)) {
+  if ((kind === "r" || kind === "d" || kind === "m") && CODES.includes(second)) {
     const places = await getPlaces(env, chatId);
     const index = Number(first);
     if (places[index]?.[0] !== second) {
@@ -979,7 +1214,7 @@ async function onFeedback(env, message, typed, question) {
   const key = `fb:${chat.id}:${kyivDay()}`;
   const count = Number((await env.BOT_KV.get(key)) || 0);
   if (count >= FEEDBACK_LIMIT) {
-    await send(env, chat.id, `Сьогодні вже надіслано ${FEEDBACK_LIMIT} повідомлення. Спробуйте завтра 🙏`, menuFor(chat.id));
+    await send(env, chat.id, `Сьогодні вже надіслано ${FEEDBACK_LIMIT} повідомлення. Спробуйте завтра 🙏`, (await menu(env, chat.id)));
     return true;
   }
   await env.BOT_KV.put(key, String(count + 1), { expirationTtl: 2 * 86400 });
@@ -992,7 +1227,7 @@ async function onFeedback(env, message, typed, question) {
   await env.BOT_KV.put(`inbox:${String(9e12 - letter.at).padStart(13, "0")}:${chat.id}`, JSON.stringify(letter),
     { expirationTtl: 60 * 86400 });
   if (await env.BOT_KV.get("dev")) await sendAuto(env, owner, letterText(letter)); // режим розробника — одразу
-  await send(env, chat.id, "✅ Надіслано розробнику. Дякуємо!", menuFor(chat.id));
+  await send(env, chat.id, "✅ Надіслано розробнику. Дякуємо!", (await menu(env, chat.id)));
   return true;
 }
 
@@ -1016,13 +1251,19 @@ async function devPanel(env, justEntered = false) {
   // Пробний запуск Франківська: чи віддає be-svitlo.oe.if.ua дані серверам Cloudflare
   const frankivsk = JSON.parse((await env.BOT_KV.get("frankivsk")) || "null");
   const ifLine = frankivsk
-    ? `🧪 Франківськ: дані є (${Object.keys(frankivsk.days).sort().map((d) => `${d.slice(8)}.${d.slice(5, 7)}`).join(", ")}), оновлено обленерго ${frankivsk.updated}`
-    : "🧪 Франківськ: даних ще немає — зачекайте 2–3 хв після деплою; якщо не з'являться, сервер обленерго не пускає Cloudflare";
+    ? `🏔 Франківськ: дані є (${Object.keys(frankivsk.days).sort().map((d) => `${d.slice(8)}.${d.slice(5, 7)}`).join(", ")}), оновлено обленерго ${frankivsk.updated}`
+    : "🏔 Франківськ: даних ще немає — зачекайте 2–3 хв після деплою; якщо не з'являться, сервер обленерго не пускає Cloudflare";
+  const te = JSON.parse((await env.BOT_KV.get("ternopil")) || "null");
+  const teLine = !te ? "🧪 Тернопіль: ще не починали — зачекайте 2–3 хв після деплою"
+    : te.error && !Object.keys(te.addr || {}).length ? `🧪 Тернопіль: сервер обленерго не відповідає Cloudflare (${te.error})`
+    : `🧪 Тернопіль: адрес підчерг ${Object.keys(te.addr || {}).length}/12` +
+      (Object.keys(te.days || {}).length ? `, дані є (${Object.keys(te.days).sort().map((d) => `${d.slice(8)}.${d.slice(5, 7)}`).join(", ")}), оновлено ${te.updated}` : ", графіка ще немає") +
+      (te.done ? "" : " · шукаю адреси…");
   return {
     text: (justEntered ? "🛠 Режим розробника увімкнено.\n\n" : "🛠 Режим розробника\n\n") +
       "• Усі зміни графіків (обидві області, усі черги) приходять сюди.\n" +
       "• Побажання людей — одразу, щойно хтось напише.\n\n" +
-      `📬 Побажань: ${keys.length}${fresh ? `, нових ${fresh}` : ""}\n${ifLine}`,
+      `📬 Побажань: ${keys.length}${fresh ? `, нових ${fresh}` : ""}\n${ifLine}\n${teLine}`,
     keyboard: { inline_keyboard: [
       [{ text: "📈 Статистика", callback_data: "dev:stats" }],
       [{ text: `📬 Пошта побажань${fresh ? ` (${fresh})` : ""}`, callback_data: "dev:inbox" }],
@@ -1088,15 +1329,16 @@ async function notifyDev(env, before, after) {
 async function onNameReply(env, chat, typed, question) {
   if (typed.startsWith("/") || BUTTON_COMMANDS.has(typed)) return false;
   // Без назви області — питання, надіслані до появи Рівного
-  const adding = question.match(/адресу з чергою (\d\.\d)(?: \(([^)]+)\))?\?/);
-  const renaming = question.match(/адреси №(\d) \((?:([^,()]+), )?черга (\d\.\d)\)/);
+  const adding = question.match(/адресу з чергою (\d\.\d|«усі черги»)(?: \(([^)]+)\))?\?/);
+  const renaming = question.match(/адреси №(\d) \((?:([^,()]+), )?черга (\d\.\d|\*)\)/);
   if (!adding && !renaming) return false;
+  const number = (text) => (/^\d\.\d$/.test(text) ? text : "*"); // «усі черги» → "*"
   const queue = adding
-    ? codeByName(adding[2]) + adding[1]
-    : codeByName(renaming[2]) + renaming[3];
+    ? codeByName(adding[2]) + number(adding[1])
+    : codeByName(renaming[2]) + number(renaming[3]);
   const name = cleanName(typed);
   if (!name) {
-    await send(env, chat.id, "Назва порожня. Спробуйте ще раз.", menuFor(chat.id));
+    await send(env, chat.id, "Назва порожня. Спробуйте ще раз.", (await menu(env, chat.id)));
     return true;
   }
   if (adding) {
@@ -1106,16 +1348,16 @@ async function onNameReply(env, chat, typed, question) {
   const places = await getPlaces(env, chat.id);
   const index = Number(renaming[1]) - 1;
   if (places[index]?.[0] !== queue) {
-    await send(env, chat.id, "Список адрес змінився. Відкрийте «⚙️ Мої адреси» ще раз.", menuFor(chat.id));
+    await send(env, chat.id, "Список адрес змінився. Відкрийте «⚙️ Мої адреси» ще раз.", (await menu(env, chat.id)));
     return true;
   }
   places[index] = setQuiet([queue, name], isQuiet(places[index]));
   await savePlaces(env, chat.id, places);
   const done = `✅ Тепер це «${labelOf(places[index])}».`;
   if (isCat(name)) {
-    if (await sendAsset(env, chat.id, CAT_FILE, { caption: `${done} Мур! 🐱`, reply_markup: menuFor(chat.id) })) return true;
+    if (await sendAsset(env, chat.id, CAT_FILE, { caption: `${done} Мур! 🐱`, reply_markup: await menu(env, chat.id) })) return true;
   }
-  await send(env, chat.id, done, menuFor(chat.id));
+  await send(env, chat.id, done, (await menu(env, chat.id)));
   return true;
 }
 
@@ -1168,19 +1410,31 @@ async function onMessage(message, env) {
   if (command === "/all") {
     const regions = [...new Set(places.map(([queue]) => regionOf(queue)))];
     return regions.length === 1
-      ? sendGeneral(env, chat.id, regions[0], menuFor(chat.id))
+      ? sendGeneral(env, chat.id, regions[0], (await menu(env, chat.id)))
       : send(env, chat.id, "Для якої області показати загальний графік?", regionKeyboard("l", chat.id));
   }
   if (command === "/info" || command === "/help") {
     const info = infoMessage(env);
     return send(env, chat.id, info.text, info.keyboard);
   }
+  if (command === "/hide") {
+    await setHidden(env, chat.id, true);
+    return send(env, chat.id, "🙈 Кнопки сховано. Повернути — команда /menu (або кнопка «Меню» біля поля вводу).",
+      Number(chat.id) < 0 ? undefined : { remove_keyboard: true });
+  }
+  if (command === "/menu") {
+    await setHidden(env, chat.id, false);
+    return places.length
+      ? send(env, chat.id, "Кнопки повернуто 👇", menuFor(chat.id))
+      : send(env, chat.id, "Оберіть свою область:", regionKeyboard("o", chat.id));
+  }
   if (command === "/start") {
     if (places.length) {
+      await setHidden(env, chat.id, false);
       return send(env, chat.id,
         "👋 Привіт! Ваші адреси:\n" + places.map(labelOf).join("\n") +
         "\n\nСкористайтеся кнопками нижче 👇 Що я вмію — у «ℹ️ Інфо».",
-        menuFor(chat.id));
+        (await menu(env, chat.id)));
     }
     return send(env, chat.id, WELCOME, regionKeyboard("o", chat.id));
   }
@@ -1198,11 +1452,11 @@ async function onMessage(message, env) {
   }
   if (command === "/now" || command === "/status") {
     return places.length
-      ? sendSchedule(env, chat.id, places, "📊 Ваш графік", menuFor(chat.id))
+      ? sendMine(env, chat.id, places, "📊 Ваш графік", await menu(env, chat.id))
       : send(env, chat.id, "Ви ще не обрали чергу. Оберіть область:", regionKeyboard("o", chat.id));
   }
   return places.length
-    ? send(env, chat.id, "Скористайтеся кнопками нижче 👇", menuFor(chat.id))
+    ? send(env, chat.id, "Скористайтеся кнопками нижче 👇", (await menu(env, chat.id)))
     : send(env, chat.id, "Оберіть свою область:", regionKeyboard("o", chat.id));
 }
 
@@ -1223,7 +1477,7 @@ function offRanges(row) {
 
 // Рядки черги: [день, 48 півгодин або undefined, що писати без графіка]
 function rowsOf(options, queue) {
-  const byDay = { r: options.rivne, i: options.frankivsk }[regionOf(queue)];
+  const byDay = { r: options.rivne, i: options.frankivsk, t: options.ternopil }[regionOf(queue)];
   const [today, tomorrow] = byDay
     ? [0, 1].map((offset) => byDay.days?.[kyivDate(offset)])
     : [TODAY, TOMORROW].map((key) => options[key]?.grid);
@@ -1255,6 +1509,18 @@ async function queueCards(env, queue, options) {
     if (value && metadata && rows.has(metadata.row)) cards.push({ png: value, when });
   }
   return cards;
+}
+
+// «Мій графік»: черги — як завжди, «уся область» — загальним графіком області
+async function sendMine(env, chatId, places, intro, keyboard) {
+  const own = places.filter(([queue]) => !isWhole(queue));
+  const regions = [...new Set(places.filter(([queue]) => isWhole(queue)).map(([queue]) => regionOf(queue)))];
+  if (!regions.length) return sendSchedule(env, chatId, places, intro, keyboard);
+  if (own.length) await sendSchedule(env, chatId, own, intro, undefined);
+  else if (intro) await send(env, chatId, intro);
+  let last;
+  for (const [i, region] of regions.entries()) last = await sendGeneral(env, chatId, region, i === regions.length - 1 ? keyboard : undefined);
+  return last;
 }
 
 // Графік адрес: картинки (одна — з підписом, кілька — альбомом) і текст; без картинок — лише текст
@@ -1348,9 +1614,11 @@ async function sendGeneralDays(env, chatId, code, data, area, keyboard, footer =
 async function sendGeneral(env, chatId, region, keyboard) {
   const options = await loadOptions(env);
   if (region === "r") return sendGeneralRivne(env, chatId, options, keyboard);
-  if (region === "i") {
-    return sendGeneralDays(env, chatId, "i", options.frankivsk, "Івано-Франківська область", keyboard,
-      `\n\n🧪 Бета · оновлено ${options.frankivsk?.updated || "—"}`);
+  if (REGIONS[region]?.key) {
+    const data = options[REGIONS[region].key];
+    return sendGeneralDays(env, chatId, region, data, REGIONS[region].area, keyboard,
+      `\n\n${REGIONS[region].beta ? "🧪 Бета · о" : "🕓 О"}новлено обленерго ${data?.updated || "—"}` +
+      (region === "t" ? `\nℹ️ Загального графіка Тернопільобленерго не публікує — бот збирає його з адрес кожної підчерги${data?.addr ? ` (знайдено ${Object.keys(data.addr).length} з 12)` : ""}.` : ""));
   }
   const days = [[TODAY, "☀️ Волинська область, графік на сьогодні"], [TOMORROW, "🌙 Волинська область, графік на завтра"]]
     .filter(([key]) => options[key]?.value)
@@ -1501,7 +1769,8 @@ async function remind(event, env) {
   // Графіки обох областей разом: номери черг не збігаються завдяки префіксу
   const days = [-1, 0, 1, 2].map((shift) => {
     const date = addDays(day, shift);
-    return { ...gridFor(options, date, event.scheduledTime), ...options.rivne?.days?.[date], ...options.frankivsk?.days?.[date] };
+    return { ...gridFor(options, date, event.scheduledTime), ...options.rivne?.days?.[date],
+      ...options.frankivsk?.days?.[date], ...options.ternopil?.days?.[date] };
   });
   const i = DAY0 + wave.slot;
   const texts = new Map();
@@ -1532,7 +1801,8 @@ async function remind(event, env) {
         { expirationTtl: 900 }).catch((err) => console.error("wave cache failed:", err && err.message));
     }
   }
-  await Promise.all(letters.slice(batch * REMIND_BATCH, (batch + 1) * REMIND_BATCH).map(async ([chatId, groups]) => {
+  const part = letters.slice(batch * REMIND_BATCH, (batch + 1) * REMIND_BATCH);
+  await Promise.all(part.map(async ([chatId, groups]) => {
     try {
       const sent = await sendAuto(env, chatId, letterOf(groups, texts));
       if (sent.error_code === 403) await forget(env, chatId, "blocked"); // бота заблокували
@@ -1540,6 +1810,7 @@ async function remind(event, env) {
       console.error("reminder failed:", err && err.message);
     }
   }));
+  return part.length;
 }
 
 // Кому надіслати в цій хвилі: [[chat_id, [[черга, [назви]], ...]], ...]; адреси з 🔕 пропускаємо.
@@ -1605,7 +1876,8 @@ async function rivneChanged(event, schedule) {
   }
 }
 
-async function checkSchedule(event, env) {
+// Повертає true, якщо запустили GitHub. second — повторний погляд посеред хвилини: лише Волинь
+async function checkSchedule(event, env, second = false) {
   let needRun;
   let known = {};
   try {
@@ -1623,15 +1895,17 @@ async function checkSchedule(event, env) {
     // Не змогли перевірити самі (сайт буває недоступний з Cloudflare) — раз на 3 хв доручаємо це GitHub,
     // інакше новий графік чекав би до 15–30 хв
     console.error("schedule check failed:", err && err.message);
+    if (second) return false;
     needRun = new Date(event.scheduledTime).getUTCMinutes() % FALLBACK_EVERY === 0;
   }
-  if (!needRun && !(await rivneChanged(event, known)) && !(await digestDue(event, env))) return;
-  await startGitHub(env);
+  if (second && !needRun) return false;
+  if (!needRun && !(await rivneChanged(event, known)) && !(await digestDue(event, env))) return false;
+  return startGitHub(env);
 }
 
 // Запустити GitHub Actions (не частіше ніж раз на DISPATCH_GAP)
 async function startGitHub(env) {
-  if (Date.now() - lastDispatch < DISPATCH_GAP) return;
+  if (Date.now() - lastDispatch < DISPATCH_GAP) return false;
   const response = await fetch(
     `https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW}/dispatches`,
     {
@@ -1647,6 +1921,7 @@ async function startGitHub(env) {
   if (!response.ok) throw new Error(`GitHub dispatch failed: ${response.status}`);
   lastDispatch = Date.now();
   console.log("GitHub Actions started");
+  return true;
 }
 
 async function sha256(text) {
