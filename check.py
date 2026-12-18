@@ -74,6 +74,9 @@ RETRY_DELAYS = (5, 10, 15)  # паузи між спробами в межах �
 # (Cloudflare запускає перевірку щохвилини, зазвичай вдається за 5–10 хв).
 WARN_AFTER = 3  # після стількох невдалих запусків старий графік у «Мій графік» не показуємо
 GIVE_UP_AFTER = 40  # і після стількох припиняємо спроби (близько 2 годин)
+# Захист від спаму для всіх областей: що й коли вже розсилали по кожному дню
+FLICKER_WINDOW = 30 * 60  # сек
+FLICKER_LIMIT = 4  # стільки розсилок змін на один день за 30 хв — далі сайт «блимає», ставимо паузу
 NO_CHANGES = "Клітинки графіка не змінилися"
 WEEKDAYS = ("Понеділок", "Вівторок", "Середа", "Четвер", "Пʼятниця", "Субота", "Неділя")
 WORKERS = 20  # скільки людям надсилаємо одночасно (загальну швидкість стримує tg.RATE)
@@ -293,16 +296,92 @@ def target_day(item: dict | None, key: str) -> date | None:
     return uploaded + timedelta(days=1) if key == TOMORROW else uploaded
 
 
-def assign_day(key: str, current: dict, options: dict) -> None:
+def assign_day(key: str, current: dict, options: dict, seen: dict | None = None) -> None:
     """Визначає current["day"] один раз — коли картинка вперше з'являється на сайті."""
+    remembered = (seen or {}).get(current.get("value") or "")
+    if remembered and remembered.get("day"):
+        # Картинку вже бачили (навіть якщо сайт її ненадовго прибирав) — день той самий
+        current["day"] = remembered["day"]
+        return
     for known_key in (key, TOMORROW, TODAY):
         known = options.get(known_key)
         if known and known.get("value") == current.get("value") and target_day(known, known_key):
             current["day"] = target_day(known, known_key).isoformat()  # та сама картинка — той самий день
             return
     day = target_day(current, key)
+    today = now_kyiv().date()
+    if key == TODAY and day and today - timedelta(days=1) <= day < today:
+        # Нова для нас картинка «на сьогодні», завантажена вчора ввечері, — це графік на сьогодні.
+        # 18.12 о 00:10 сайт показав картинку з 22:07 одразу «на сьогодні», а «на завтра» перед тим
+        # зникло — за днем завантаження бот вирішив, що це графік за 17.12
+        day = today
     if day:
         current["day"] = day.isoformat()
+
+
+def remember(seen: dict, value: str, day: str | None, sent: bool = False) -> None:
+    """Пам'ять про картинки: на який день і чи вже надсилали (сайт опівночі «блимає»)."""
+    if not value:
+        return
+    entry = seen.pop(value, {})
+    entry["day"] = day or entry.get("day")
+    if sent:
+        entry["sent"] = entry["day"]
+    seen[value] = entry
+    while len(seen) > 12:
+        seen.pop(next(iter(seen)))
+
+
+def grid_mark(grid: dict) -> str:
+    return hashlib.sha1(json.dumps(grid, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def announce_gate(state: dict, region: str, day: str, grid: dict) -> tuple[str | None, dict | None]:
+    """
+    Чи можна розсилати графік області на день. Повертає (причина НЕ надсилати, останній надісланий графік).
+    «same» — люди вже отримали саме такий графік (сайт прибрав його і повернув, або картинка «блимнула»);
+    «flicker» — за 30 хв уже FLICKER_LIMIT розсилок на цей день, сайт «стрибає» між версіями.
+    """
+    entry = state.setdefault("announced", {}).get(f"{region}:{day}") or {}
+    if entry.get("mark") == grid_mark(grid):
+        return "same", entry.get("grid")
+    now = now_kyiv().timestamp()
+    if len([t for t in entry.get("times", []) if now - t < FLICKER_WINDOW]) >= FLICKER_LIMIT:
+        return "flicker", entry.get("grid")
+    return None, entry.get("grid")
+
+
+def note_announced(state: dict, region: str, day: str, grid: dict) -> None:
+    book = state.setdefault("announced", {})
+    now = now_kyiv().timestamp()
+    entry = book.get(f"{region}:{day}") or {}
+    book[f"{region}:{day}"] = {"mark": grid_mark(grid), "grid": grid,
+                               "times": [t for t in entry.get("times", []) if now - t < FLICKER_WINDOW] + [now]}
+    oldest = (now_kyiv().date() - timedelta(days=1)).isoformat()
+    for key in [key for key in book if key.split(":", 1)[1] < oldest]:
+        del book[key]
+
+
+def seed_announced(state: dict, region: str, days: dict) -> None:
+    """Перший запуск із захистом: те, що вже збережено, люди вже отримали (без лічильника пауз)."""
+    book = state.setdefault("announced", {})
+    for day, grid in days.items():
+        if grid and day and f"{region}:{day}" not in book:
+            book[f"{region}:{day}"] = {"mark": grid_mark(grid), "grid": grid, "times": []}
+
+
+def flicker_note(state: dict, region: str, day: str, name: str) -> None:
+    """Сказати власнику (раз на паузу), що розсилку по області призупинено."""
+    entry = state.setdefault("announced", {}).setdefault(f"{region}:{day}", {})
+    now = now_kyiv().timestamp()
+    print(f"::warning::{name}, {day}: сайт «блимає» — розсилку змін призупинено на 30 хв")
+    token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN", "").strip(), os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if token and chat_id and now - entry.get("noted", 0) > FLICKER_WINDOW:
+        entry["noted"] = now
+        call(token, "sendMessage", {"chat_id": chat_id, "disable_notification": True, "text":
+             f"⚠️ {name}: графік на {day[8:]}.{day[5:7]} за 30 хв змінювався {FLICKER_LIMIT}+ рази — "
+             "схоже, сайт обленерго «блимає». Розсилку змін по ньому призупинено на 30 хв, "
+             "потім люди отримають лише актуальну версію."})
 
 
 def is_new_day(previous: dict | None, current: dict, key: str = TODAY) -> bool:
@@ -732,7 +811,8 @@ def update_rivne(token: str, cf: Cloudflare, state: dict, dry_run: bool) -> tupl
 
     today = now_kyiv().date()
     tracked = {today.isoformat(): TODAY, (today + timedelta(days=1)).isoformat(): TOMORROW}
-    sent_any = changed = False
+    seed_announced(state, "r", saved["days"])
+    sent_any = changed = paused = False
     for day, key in tracked.items():
         grid, old_grid = days.get(day), saved["days"].get(day)
         if not grid:
@@ -740,21 +820,32 @@ def update_rivne(token: str, cf: Cloudflare, state: dict, dry_run: bool) -> tupl
             continue
         if grid == old_grid:
             continue
-        if not first_run and not dry_run and cf.enabled:
+        reason, last = announce_gate(state, "r", day, grid)
+        if reason == "flicker" and not first_run:
+            flicker_note(state, "r", day, "Рівне")
+            paused = True
+            continue  # не запам'ятовуємо: коли сайт заспокоїться, надішлемо актуальне
+        if reason == "same":
+            print(f"Рівне, {TRACKED[key]}: такий графік уже надсилали — сайт лише повернув його")
+        elif not first_run and not dry_run and cf.enabled:
             print(f"Виявлено зміну: Рівне, {TRACKED[key]}")
             try:
                 cf.load()
-                sent_any = bool(send_subscribers(token, cf, key, {"grid": grid, "date": updated}, old_grid)) or sent_any
+                sent_any = bool(send_subscribers(token, cf, key, {"grid": grid, "date": updated}, old_grid or last)) or sent_any
             except WorkerError as exc:
                 print(f"::error::{exc}")
                 return sent_any, True  # відбиток не оновлено — наступний запуск повторить
+            note_announced(state, "r", day, grid)
+        elif first_run or dry_run:
+            note_announced(state, "r", day, grid)
         saved["days"][day] = grid
         changed = True
     for day in [day for day in saved["days"] if day < today.isoformat()]:
         del saved["days"][day]
     if changed:
         saved["updated"] = updated
-    saved["mark"] = mark
+    if not paused:  # на паузі відбиток не оновлюємо — Cloudflare запустить нас знову
+        saved["mark"] = mark
     return sent_any, False
 
 
@@ -788,6 +879,7 @@ def update_frankivsk(token: str, cf: Cloudflare, state: dict, dry_run: bool) -> 
     today = now_kyiv().date()
     updated = if_iso(data.get("updated", ""), today)
     tracked = {today.isoformat(): TODAY, (today + timedelta(days=1)).isoformat(): TOMORROW}
+    seed_announced(state, "i", saved["days"])
     sent_any = changed = False
     for day, key in tracked.items():
         raw = data["days"].get(day) or {}
@@ -798,14 +890,23 @@ def update_frankivsk(token: str, cf: Cloudflare, state: dict, dry_run: bool) -> 
             continue
         if grid == old_grid:
             continue
-        if not first_run and not dry_run:
+        reason, last = announce_gate(state, "i", day, grid)
+        if reason == "flicker" and not first_run:
+            flicker_note(state, "i", day, "Франківськ")
+            continue  # не запам'ятовуємо: наступний запуск надішле актуальне
+        if reason == "same":
+            print(f"Франківськ, {TRACKED[key]}: такий графік уже надсилали — сайт лише повернув його")
+        elif not first_run and not dry_run:
             print(f"Виявлено зміну: Франківськ, {TRACKED[key]}")
             try:
                 cf.load()
-                sent_any = bool(send_subscribers(token, cf, key, {"grid": grid, "date": updated}, old_grid)) or sent_any
+                sent_any = bool(send_subscribers(token, cf, key, {"grid": grid, "date": updated}, old_grid or last)) or sent_any
             except WorkerError as exc:
                 print(f"::error::{exc}")
                 return sent_any, True  # стан не оновлено — наступний запуск повторить
+            note_announced(state, "i", day, grid)
+        else:
+            note_announced(state, "i", day, grid)
         saved["days"][day] = grid
         changed = True
     for day in [day for day in saved["days"] if day < today.isoformat()]:
@@ -889,6 +990,7 @@ def main() -> int:
     first_run = not options
     owner_done = state.setdefault("owner_done", {})
     unread = state.setdefault("unread", {})  # графіки, картинку яких поки не розібрали
+    seen = state.setdefault("seen", {})  # картинка → {"day", "sent"}: пам'ять, навіть коли сайт її прибрав
     fetched_any = False
     sent_any = False
 
@@ -917,7 +1019,8 @@ def main() -> int:
             continue
 
         previous = options.get(key)
-        assign_day(key, current, options)
+        assign_day(key, current, options, seen)
+        remember(seen, current["value"], current.get("day"))
         if unchanged(previous, current):
             previous.setdefault("day", current.get("day"))  # стан зі старої версії
             if not previous.get("grid"):
@@ -929,10 +1032,30 @@ def main() -> int:
 
         current["grid"] = try_grid(current["value"], f"зображення {key}")
 
+        day = target_day(current, key)
+        today = now_kyiv().date()
+        if not first_run and day and (day < today if key == TODAY else day <= today):
+            # Опівночі сайт кілька хвилин може «стрибати» між учорашньою і сьогоднішньою картинкою
+            # (17.12 о 00:08 «на сьогодні» знову показало графік за 16.12). Такий графік запам'ятовуємо,
+            # щоб Cloudflare не запускав нас щохвилини, але людям не надсилаємо
+            print(f"{label}: на сайті графік за {day:%d.%m} — застарілий, не надсилаємо")
+            options[key] = current
+            unread.pop(key, None)
+            continue
+        if not first_run and day and seen.get(current["value"], {}).get("sent") == day.isoformat():
+            # Ту саму картинку на той самий день уже надсилали: сайт її ненадовго прибирав
+            # і повернув (18.12 00:10–00:17 тричі прийшло «🆕 Графік на завтра»)
+            print(f"{label}: цей графік уже надсилали — сайт лише повернув його, не надсилаємо")
+            options[key] = current
+            unread.pop(key, None)
+            continue
+
         if first_run:
             # Найперший запуск — лише запам'ятовуємо стан без спаму
             options[key] = current
             continue
+        if not any(key.startswith("v:") for key in state.get("announced", {})):
+            seed_announced(state, "v", {old.get("day"): old.get("grid") for old in options.values() if old})
 
         stamp = f"{current['value']}|{current['date']}"
         if current["grid"]:
@@ -958,6 +1081,15 @@ def main() -> int:
             options[key] = current
             continue
 
+        reason, _ = announce_gate(state, "v", current.get("day") or "", current["grid"])
+        if reason == "same":
+            print(f"{label}: такий графік на {current.get('day')} уже надсилали — не надсилаємо")
+            options[key] = current
+            continue
+        if reason == "flicker":
+            flicker_note(state, "v", current.get("day") or "", "Волинь")
+            continue  # стан не оновлюємо: Cloudflare запускатиме нас, доки сайт не заспокоїться
+
         print(f"Виявлено зміну: {label}\n{text}")
         if dry_run:
             delivered = True
@@ -979,6 +1111,9 @@ def main() -> int:
         if delivered:
             options[key] = current
             owner_done.pop(key, None)
+            remember(seen, current["value"], current.get("day"), sent=True)
+            if current.get("day"):
+                note_announced(state, "v", current["day"], current["grid"])
         else:
             # Стан не оновлюємо — наступний запуск спробує надіслати ще раз
             print(f"::warning::{label}: не надіслано, повторимо наступного разу")
