@@ -124,6 +124,9 @@
     "/media/2026/12/6b25123911f42_GPV.png": {
       "day": "2026-12-18",
       "sent": "2026-12-18"
+    },
+    "/media/2026/12/6b2518fbc6aba_GPV.png": {
+      "day": "2026-12-18"
     }
   },
   "announced": {
@@ -184,6 +187,12 @@
       "times": [
         1797591736.45696
       ]
+    }
+  },
+  "unread": {
+    "pw_gpv_image_today": {
+      "stamp": "/media/2026/12/6b2518fbc6aba_GPV.png|2026-12-18T13:01:59+00:00",
+      "count": 1
     }
   }
 }
